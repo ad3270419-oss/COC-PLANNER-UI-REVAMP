@@ -14,8 +14,9 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
 /**
- * Receives AlarmManager.setAlarmClock() broadcasts, acquires a brief WakeLock,
- * posts a high-priority reminder notification, and removes the fired alarm from storage.
+ * Receives native AlarmManager broadcasts, acquires a brief WakeLock,
+ * verifies the record is still SCHEDULED (never posts for CANCELLED/missing/FIRED),
+ * marks it FIRED in 7-day history, and posts a high-priority BigText notification.
  */
 public class ClashAlarmReceiver extends BroadcastReceiver {
     private static final String TAG = "ClashAlarmReceiver";
@@ -52,6 +53,39 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
                 wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             }
 
+            // Record that was CANCELLED, missing, or already FIRED must NOT post
+            if (!ClashAlarmManager.markFiredAndShouldPost(appContext, id)) {
+                return;
+            }
+
+            postNotification(appContext, id, title, body);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed handling alarm broadcast id=" + id, e);
+        } finally {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                try {
+                    wakeLock.release();
+                } catch (Exception ignored) {
+                    // Ignore release errors if WakeLock already timed out
+                }
+            }
+        }
+    }
+
+    public static boolean postNotification(
+        Context context,
+        int notificationId,
+        String title,
+        String body
+    ) {
+        if (context == null) {
+            return false;
+        }
+        Context appContext = context.getApplicationContext();
+        String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "Clash Planner";
+        String safeBody = body != null ? body : "";
+
+        try {
             ClashAlarmManager.ensureNotificationChannel(appContext);
 
             Intent launchIntent = new Intent(appContext, MainActivity.class);
@@ -62,9 +96,14 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP
             );
+            int safeNotifId =
+                notificationId >= 0
+                    ? notificationId
+                    : (int) (System.currentTimeMillis() & 0x7fffffff);
+
             PendingIntent contentIntent = PendingIntent.getActivity(
                 appContext,
-                id >= 0 ? id : 0,
+                safeNotifId,
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
@@ -72,9 +111,9 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
             NotificationCompat.Builder builder =
                 new NotificationCompat.Builder(appContext, ClashAlarmManager.CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_stat_clash)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_REMINDER)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -89,27 +128,19 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
                         Manifest.permission.POST_NOTIFICATIONS
                     ) == PackageManager.PERMISSION_GRANTED;
 
-            if (canNotify) {
-                NotificationManagerCompat.from(appContext)
-                    .notify(id >= 0 ? id : (int) (System.currentTimeMillis() & 0x7fffffff), builder.build());
-            } else {
-                Log.w(TAG, "POST_NOTIFICATIONS not granted; skipped notification id=" + id);
+            if (!canNotify) {
+                Log.w(TAG, "POST_NOTIFICATIONS not granted; skipped notification id=" + safeNotifId);
+                return false;
             }
+
+            NotificationManagerCompat.from(appContext).notify(safeNotifId, builder.build());
+            return true;
         } catch (SecurityException se) {
-            Log.e(TAG, "SecurityException posting alarm notification id=" + id, se);
+            Log.e(TAG, "SecurityException posting notification id=" + notificationId, se);
+            return false;
         } catch (Exception e) {
-            Log.e(TAG, "Failed posting alarm notification id=" + id, e);
-        } finally {
-            if (id >= 0) {
-                ClashAlarmManager.removeFromStore(appContext, id);
-            }
-            if (wakeLock != null && wakeLock.isHeld()) {
-                try {
-                    wakeLock.release();
-                } catch (Exception ignored) {
-                    // Ignore release errors if already timed out
-                }
-            }
+            Log.e(TAG, "Failed posting notification id=" + notificationId, e);
+            return false;
         }
     }
 }

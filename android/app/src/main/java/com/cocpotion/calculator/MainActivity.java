@@ -42,6 +42,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ensureUpgradeNotificationChannel();
+        ClashAlarmManager.captureProcessExitReasons(getApplicationContext());
         Window window = getWindow();
         if (window != null) {
             int topThemeColor = Color.parseColor("#0f172a");
@@ -305,6 +306,79 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String syncAll(String specsJson, String metaJson) {
+            try {
+                return ClashAlarmManager.syncAll(appContext, specsJson, metaJson);
+            } catch (Exception e) {
+                return buildErrorJson(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String getHealth() {
+            try {
+                return ClashAlarmManager.getHealthJson(appContext);
+            } catch (Exception e) {
+                return "{\"scheduledCount\":0,\"droppedCount\":0,\"missedCount\":0,\"lastRearmAt\":null,\"lastExitReason\":null,\"exactOk\":false}";
+            }
+        }
+
+        @JavascriptInterface
+        public String getMissed() {
+            try {
+                return ClashAlarmManager.getMissedJson(appContext);
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public String ackMissed(String idsJson) {
+            try {
+                return ClashAlarmManager.ackMissed(appContext, idsJson);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String getLog(int limit) {
+            try {
+                return ClashAlarmManager.getLogJson(appContext, limit);
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public String scheduleTest() {
+            try {
+                return ClashAlarmManager.scheduleTestAlarmJson(appContext);
+            } catch (Exception e) {
+                return buildErrorJson(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String postCatchup(String title, String body) {
+            try {
+                return ClashAlarmManager.postCatchupNotification(appContext, title, body);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String cancelAll_legacy_migration() {
+            try {
+                return ClashAlarmManager.recordLegacyMigration(appContext);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
+        }
+
+        // Thin wrappers over the same v2 store for backward compatibility
+        @JavascriptInterface
         public String scheduleBatch(String itemsJson) {
             try {
                 if (itemsJson == null || itemsJson.trim().isEmpty()) {
@@ -335,9 +409,7 @@ public class MainActivity extends BridgeActivity {
                 }
                 return "OK";
             } catch (Exception e) {
-                String msg = e.getMessage();
-                return "ERROR: "
-                    + (msg != null && !msg.isEmpty() ? msg : e.getClass().getSimpleName());
+                return "ERROR: " + safeErrorMessage(e);
             }
         }
 
@@ -360,9 +432,7 @@ public class MainActivity extends BridgeActivity {
                 }
                 return "OK";
             } catch (Exception e) {
-                String msg = e.getMessage();
-                return "ERROR: "
-                    + (msg != null && !msg.isEmpty() ? msg : e.getClass().getSimpleName());
+                return "ERROR: " + safeErrorMessage(e);
             }
         }
 
@@ -372,6 +442,22 @@ public class MainActivity extends BridgeActivity {
                 return ClashAlarmManager.getPendingJson(appContext);
             } catch (Exception e) {
                 return "[]";
+            }
+        }
+
+        private static String safeErrorMessage(Exception e) {
+            String msg = e.getMessage();
+            return (msg != null && !msg.isEmpty()) ? msg : e.getClass().getSimpleName();
+        }
+
+        private static String buildErrorJson(Exception e) {
+            try {
+                JSONObject err = new JSONObject();
+                err.put("ok", false);
+                err.put("error", safeErrorMessage(e));
+                return err.toString();
+            } catch (Exception ignored) {
+                return "{\"ok\":false,\"error\":\"bridge_error\"}";
             }
         }
     }

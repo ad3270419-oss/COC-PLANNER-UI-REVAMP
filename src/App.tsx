@@ -23,13 +23,21 @@ import {
   type WallUpgradeHistoryItem,
 } from './components/FiveMonthUpgradeHistory';
 import {
+  checkAndNotifyMissedAlerts,
+  clearMissedAlertsInSettings,
   ensureChannel,
+  getNotificationHealth,
+  getNotificationLog,
   getNotificationStatus,
   getPendingAlarmCount,
+  getRecentMissedForSettings,
   isNativeNotificationPlatform,
   scheduleTestAlarm,
   syncAllNotifications,
   type AccountSnapshot,
+  type MissedAlertItem,
+  type NativeLogEvent,
+  type NotificationHealthSnapshot,
   type NotificationStatusSnapshot,
 } from './services/notificationEngine';
 import {
@@ -4735,6 +4743,12 @@ export default function App() {
   const [notificationStatus, setNotificationStatus] = useState<NotificationStatusSnapshot>(() =>
     getNotificationStatus()
   );
+  const [notificationHealth, setNotificationHealth] = useState<NotificationHealthSnapshot | null>(
+    () => getNotificationHealth()
+  );
+  const [missedAlertsForSettings, setMissedAlertsForSettings] = useState<MissedAlertItem[]>([]);
+  const [notificationLogs, setNotificationLogs] = useState<NativeLogEvent[]>([]);
+  const [isNotifLogExpanded, setIsNotifLogExpanded] = useState<boolean>(false);
   const [testAlarmConfirmText, setTestAlarmConfirmText] = useState<string | null>(null);
   const [isRefreshingAlarms, setIsRefreshingAlarms] = useState<boolean>(false);
   const [isSchedulingTestAlarm, setIsSchedulingTestAlarm] = useState<boolean>(false);
@@ -5209,6 +5223,9 @@ export default function App() {
   const latestNotificationSnapshotsRef = useRef<AccountSnapshot[]>([]);
   const latestActiveAccountIdRef = useRef<string>(activeAccountId);
   const hasRunInitialNotificationSyncRef = useRef<boolean>(false);
+  const debouncedSyncTimerRef = useRef<number | null>(null);
+  const pendingDebouncedSyncRef = useRef<boolean>(false);
+  const prevIsEditingTimersRef = useRef<boolean>(false);
   latestActiveAccountIdRef.current = activeAccountId;
 
   const liveActiveNotificationData: SavedState = {
@@ -5247,42 +5264,74 @@ export default function App() {
     liveActiveNotificationData
   );
 
-  // Sync once on launch after initial accounts have loaded (forced re-register + full cleanup)
+  // Sync once on launch after initial accounts have loaded (trusted_full + missed-alert check)
   useEffect(() => {
     if (!isNativeNotificationPlatform()) return;
     const snapshots = latestNotificationSnapshotsRef.current;
     if (snapshots.length === 0) return;
     void syncAllNotifications(snapshots, {
-      force: true,
-      fullCleanup: true,
+      mode: 'trusted_full',
       activeVillageId: latestActiveAccountIdRef.current,
-    }).then(() => {
-      setNotificationStatus(getNotificationStatus());
-    });
+    })
+      .then(() => checkAndNotifyMissedAlerts())
+      .then((missedRes) => {
+        if (missedRes.toast) {
+          showToast('error', missedRes.toast);
+        }
+        setNotificationStatus(getNotificationStatus());
+        setNotificationHealth(getNotificationHealth());
+        setMissedAlertsForSettings(getRecentMissedForSettings());
+      });
   }, []);
 
-  // Single debounced (~500ms) sync whenever accounts or any upgrade/boost/helper data changes
+  // Unmount cleanup for the debounced sync timer
+  useEffect(() => {
+    return () => {
+      if (debouncedSyncTimerRef.current !== null) {
+        window.clearTimeout(debouncedSyncTimerRef.current);
+        debouncedSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Single debounced (~500ms) sync whenever accounts or any upgrade/boost/helper data changes.
+  // Never drops a pending sync when rapid account switches or temporary timer edits happen.
   useEffect(() => {
     if (!hasRunInitialNotificationSyncRef.current) {
       hasRunInitialNotificationSyncRef.current = true;
       return;
     }
-    if (!isNativeNotificationPlatform() || isEditingTimers) return;
+    if (!isNativeNotificationPlatform()) return;
+    if (isEditingTimers) {
+      pendingDebouncedSyncRef.current = true;
+      prevIsEditingTimersRef.current = true;
+      return;
+    }
     const snapshots = latestNotificationSnapshotsRef.current;
     if (snapshots.length === 0) return;
 
-    const timerId = window.setTimeout(() => {
-      void syncAllNotifications(latestNotificationSnapshotsRef.current, {
+    const justFinishedEditing = prevIsEditingTimersRef.current && pendingDebouncedSyncRef.current;
+    prevIsEditingTimersRef.current = false;
+    pendingDebouncedSyncRef.current = true;
+
+    if (debouncedSyncTimerRef.current !== null) {
+      window.clearTimeout(debouncedSyncTimerRef.current);
+    }
+
+    const delayMs = justFinishedEditing ? 150 : 500;
+    debouncedSyncTimerRef.current = window.setTimeout(() => {
+      debouncedSyncTimerRef.current = null;
+      pendingDebouncedSyncRef.current = false;
+      const latestSnapshots = latestNotificationSnapshotsRef.current;
+      if (latestSnapshots.length === 0) return;
+      void syncAllNotifications(latestSnapshots, {
+        mode: 'normal',
         activeVillageId: latestActiveAccountIdRef.current,
-        fullCleanup: false,
       }).then(() => {
         setNotificationStatus(getNotificationStatus());
+        setNotificationHealth(getNotificationHealth());
       });
-    }, 500);
-
-    return () => {
-      window.clearTimeout(timerId);
-    };
+    }, delayMs);
   }, [
     isEditingTimers,
     accounts,
@@ -5302,7 +5351,7 @@ export default function App() {
     labApprentice,
   ]);
 
-  // Native-only resume sync on visibilitychange + window focus (isolated from Master Tick Interval)
+  // Native-only resume sync on visibilitychange + window focus (throttled once per 60s)
   useEffect(() => {
     if (!isNativeNotificationPlatform()) return;
     let lastResumeForcedSyncTs = 0;
@@ -5317,13 +5366,18 @@ export default function App() {
       void ensureChannel()
         .then(() =>
           syncAllNotifications(snapshots, {
-            force: true,
-            fullCleanup: false,
+            mode: 'force',
             activeVillageId: latestActiveAccountIdRef.current,
           })
         )
-        .then(() => {
+        .then(() => checkAndNotifyMissedAlerts())
+        .then((missedRes) => {
+          if (missedRes.toast) {
+            showToast('error', missedRes.toast);
+          }
           setNotificationStatus(getNotificationStatus());
+          setNotificationHealth(getNotificationHealth());
+          setMissedAlertsForSettings(getRecentMissedForSettings());
         });
     };
 
@@ -5342,6 +5396,9 @@ export default function App() {
       const count = await getPendingAlarmCount();
       setPendingAlarmCount(count);
       setNotificationStatus(getNotificationStatus());
+      setNotificationHealth(getNotificationHealth());
+      setMissedAlertsForSettings(getRecentMissedForSettings());
+      setNotificationLogs(getNotificationLog(10));
     } finally {
       setIsRefreshingAlarms(false);
     }
@@ -5356,6 +5413,8 @@ export default function App() {
       const count = await getPendingAlarmCount();
       setPendingAlarmCount(count);
       setNotificationStatus(getNotificationStatus());
+      setNotificationHealth(getNotificationHealth());
+      setNotificationLogs(getNotificationLog(10));
       if (scheduledAt) {
         const hh = String(scheduledAt.getHours()).padStart(2, '0');
         const mm = String(scheduledAt.getMinutes()).padStart(2, '0');
@@ -5373,10 +5432,12 @@ export default function App() {
       void refreshNotificationDiagnostics();
     } else if (!isBackupModalOpen) {
       setTestAlarmConfirmText(null);
+      setIsNotifLogExpanded(false);
     }
   }, [isBackupModalOpen, refreshNotificationDiagnostics]);
 
-  // Switch between village profiles when tapping an account pill (pencil icon is isolated)
+  // Switch between village profiles when tapping an account pill (pencil icon is isolated).
+  // Flush live active village data into accounts first so non-open villages never go stale.
   const handleAccountChipClick = (account: VillageProfile) => {
     triggerHaptic(15);
     if (account.id === activeAccountId) {
@@ -5385,6 +5446,27 @@ export default function App() {
 
     if (isEditingTimers) {
       discardUnconfirmedTimerEdits();
+    } else {
+      const flushedAccounts = accounts.map((acc) =>
+        acc.id === activeAccountId ? { ...acc, data: liveActiveNotificationData } : acc
+      );
+      setAccounts(flushedAccounts);
+      try {
+        const multiPayload: MultiAccountStorage = {
+          activeAccountId: account.id,
+          accounts: flushedAccounts,
+        };
+        localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(multiPayload));
+      } catch {
+        // Ignore storage write error — React state was already updated above
+      }
+      const nextTarget = flushedAccounts.find((a) => a.id === account.id) ?? account;
+      latestNotificationSnapshotsRef.current = mapVillageProfilesToNotificationSnapshots(
+        flushedAccounts,
+        nextTarget.id,
+        nextTarget.data
+      );
+      latestActiveAccountIdRef.current = nextTarget.id;
     }
 
     setActiveAccountId(account.id);
@@ -7021,13 +7103,14 @@ export default function App() {
       void ensureChannel()
         .then(() =>
           syncAllNotifications(restoredSnapshots, {
-            force: true,
-            fullCleanup: true,
+            mode: 'trusted_full',
             activeVillageId: activeProfile.id,
           })
         )
         .then(() => {
           setNotificationStatus(getNotificationStatus());
+          setNotificationHealth(getNotificationHealth());
+          setMissedAlertsForSettings(getRecentMissedForSettings());
         });
     }
 
@@ -10577,83 +10660,227 @@ export default function App() {
               </button>
             </div>
 
-            {isNativeNotificationPlatform() && (
-              <div className="rounded-2xl p-3.5 bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-gray-200">
-                    Saved alarms (app list):{' '}
-                    <span className="font-extrabold text-[#fbbf24]">
-                      {pendingAlarmCount !== null ? pendingAlarmCount : '—'}
-                    </span>
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isRefreshingAlarms}
-                      onClick={() => {
-                        triggerHaptic(12);
-                        void refreshNotificationDiagnostics();
-                      }}
-                      className="tactile text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-200 border border-white/15 cursor-pointer disabled:opacity-50"
-                    >
-                      {isRefreshingAlarms ? '...' : 'Refresh'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isSchedulingTestAlarm}
-                      onClick={() => void handleScheduleTestAlarm()}
-                      className="tactile text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-[#fbbf24] border border-amber-400/40 cursor-pointer disabled:opacity-50"
-                    >
-                      {isSchedulingTestAlarm ? '...' : 'Test (1 min)'}
-                    </button>
-                  </div>
-                </div>
-                {notificationStatus.lastForcedRegisterAt !== null && (
-                  <div className="text-[11px] text-gray-400">
-                    Alarms refreshed{' '}
-                    {(() => {
-                      const d = new Date(notificationStatus.lastForcedRegisterAt);
-                      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                    })()}{' '}
-                    ({notificationStatus.desiredCount} set)
-                  </div>
-                )}
-                {notificationStatus.lastReport !== null && (
-                  <div className="text-[11px] text-gray-400">
-                    {(() => {
-                      const r = notificationStatus.lastReport;
-                      const d = new Date(r.at);
-                      const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                      const missingPart = r.missing > 0 ? `, missing ${r.missing}` : '';
-                      const cancelledVillagesPart =
-                        r.cancelled > 0 && r.cancelledVillages.length > 0
-                          ? ` (${r.cancelledVillages.join(', ')})`
-                          : '';
-                      return `Last sync ${hhmm}: set ${r.scheduled}, cancelled ${r.cancelled}, failed ${r.failed}${missingPart}${cancelledVillagesPart}`;
-                    })()}
-                  </div>
-                )}
-                {(testAlarmConfirmText ||
+            {isNativeNotificationPlatform() &&
+              (() => {
+                const formatHHMM = (ts: number) => {
+                  const d = new Date(ts);
+                  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                };
+                const health = notificationHealth;
+                const scheduledDisplay =
+                  health !== null
+                    ? health.scheduledCount
+                    : pendingAlarmCount !== null
+                      ? pendingAlarmCount
+                      : '—';
+                const droppedCount = health?.droppedCount ?? 0;
+                const missedCount = Math.max(
+                  health?.missedCount ?? 0,
+                  missedAlertsForSettings.length
+                );
+                const permBlocked =
                   notificationStatus.permission === 'denied' ||
-                  notificationStatus.permission === 'blocked' ||
-                  notificationStatus.exact === 'denied') && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    {testAlarmConfirmText && (
-                      <span className="font-bold text-emerald-300">{testAlarmConfirmText}</span>
+                  notificationStatus.permission === 'blocked';
+                const exactOff =
+                  notificationStatus.exact === 'denied' || (health !== null && !health.exactOk);
+                const hasSyncFailures = (notificationStatus.lastReport?.failed ?? 0) > 0;
+                const isHealthy =
+                  !permBlocked &&
+                  !exactOff &&
+                  droppedCount === 0 &&
+                  missedCount === 0 &&
+                  !hasSyncFailures;
+
+                return (
+                  <div className="rounded-2xl p-3.5 bg-white/5 border border-white/10 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-bold text-gray-200">
+                          Notification health
+                        </span>
+                        <span
+                          className={`text-[11px] font-extrabold ${
+                            isHealthy
+                              ? 'text-emerald-300'
+                              : permBlocked
+                                ? 'text-rose-300'
+                                : 'text-amber-300'
+                          }`}
+                        >
+                          {isHealthy ? 'OK' : 'Needs attention'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isRefreshingAlarms}
+                          onClick={() => {
+                            triggerHaptic(12);
+                            void refreshNotificationDiagnostics();
+                          }}
+                          className="tactile text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-gray-200 border border-white/15 cursor-pointer disabled:opacity-50"
+                        >
+                          {isRefreshingAlarms ? '...' : 'Refresh'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSchedulingTestAlarm}
+                          onClick={() => void handleScheduleTestAlarm()}
+                          className="tactile text-[11px] font-extrabold px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-[#fbbf24] border border-amber-400/40 cursor-pointer disabled:opacity-50"
+                        >
+                          {isSchedulingTestAlarm ? '...' : 'Test (1 min)'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-300">
+                      <span>
+                        Saved:{' '}
+                        <span className="font-extrabold text-[#fbbf24]">{scheduledDisplay}</span>
+                      </span>
+                      <span>
+                        Re-armed:{' '}
+                        <span className="font-bold text-gray-200">
+                          {health?.lastRearmAt
+                            ? formatHHMM(health.lastRearmAt)
+                            : notificationStatus.lastForcedRegisterAt
+                              ? formatHHMM(notificationStatus.lastForcedRegisterAt)
+                              : '—'}
+                        </span>
+                      </span>
+                      <span>
+                        Missed:{' '}
+                        <span
+                          className={`font-extrabold ${
+                            missedCount > 0 ? 'text-amber-300' : 'text-gray-200'
+                          }`}
+                        >
+                          {missedCount}
+                        </span>
+                      </span>
+                      <span>
+                        Dropped:{' '}
+                        <span
+                          className={`font-extrabold ${
+                            droppedCount > 0 ? 'text-amber-300' : 'text-gray-200'
+                          }`}
+                        >
+                          {droppedCount}
+                        </span>
+                      </span>
+                    </div>
+
+                    {health?.lastExitReason && (
+                      <div className="text-[11px] text-gray-400">
+                        Last stop: <span className="text-gray-300">{health.lastExitReason}</span>
+                      </div>
                     )}
-                    {(notificationStatus.permission === 'denied' ||
-                      notificationStatus.permission === 'blocked') && (
-                      <span className="font-bold text-rose-300">Notifications blocked</span>
+
+                    {notificationStatus.lastReport !== null && (
+                      <div className="text-[11px] text-gray-400">
+                        {(() => {
+                          const r = notificationStatus.lastReport;
+                          const missingPart = r.missing > 0 ? `, missing ${r.missing}` : '';
+                          const cancelledVillagesPart =
+                            r.cancelled > 0 && r.cancelledVillages.length > 0
+                              ? ` (${r.cancelledVillages.join(', ')})`
+                              : '';
+                          return `Last sync ${formatHHMM(r.at)}: set ${r.scheduled}, cancelled ${r.cancelled}, failed ${r.failed}${missingPart}${cancelledVillagesPart}`;
+                        })()}
+                      </div>
                     )}
-                    {notificationStatus.permission !== 'denied' &&
-                      notificationStatus.permission !== 'blocked' &&
-                      notificationStatus.exact === 'denied' && (
-                        <span className="font-bold text-amber-300">Exact alarms off</span>
+
+                    {notificationStatus.lastLaunchReport !== null &&
+                      notificationStatus.lastLaunchReport.at !==
+                        notificationStatus.lastReport?.at && (
+                        <div className="text-[11px] text-gray-400">
+                          {(() => {
+                            const r = notificationStatus.lastLaunchReport;
+                            return `Launch sync ${formatHHMM(r.at)}: set ${r.scheduled}, cancelled ${r.cancelled}, failed ${r.failed}`;
+                          })()}
+                        </div>
                       )}
+
+                    {(testAlarmConfirmText || permBlocked || exactOff) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        {testAlarmConfirmText && (
+                          <span className="font-bold text-emerald-300">{testAlarmConfirmText}</span>
+                        )}
+                        {permBlocked && (
+                          <span className="font-bold text-rose-300">Notifications blocked</span>
+                        )}
+                        {!permBlocked && exactOff && (
+                          <span className="font-bold text-amber-300">Exact alarms off</span>
+                        )}
+                      </div>
+                    )}
+
+                    {missedAlertsForSettings.length > 0 && (
+                      <div className="pt-1.5 border-t border-white/10 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-amber-300">
+                            Missed alerts ({missedAlertsForSettings.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic(10);
+                              clearMissedAlertsInSettings();
+                              setMissedAlertsForSettings([]);
+                              setNotificationHealth(getNotificationHealth());
+                              setNotificationLogs(getNotificationLog(10));
+                            }}
+                            className="tactile text-[10px] font-extrabold px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-gray-200 border border-white/15 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div className="space-y-0.5 max-h-24 overflow-y-auto">
+                          {missedAlertsForSettings.map((item) => (
+                            <div
+                              key={`${item.id}-${item.triggerAt}`}
+                              className="text-[10px] text-gray-300 truncate"
+                            >
+                              {formatHHMM(item.triggerAt)} • {item.villageName} —{' '}
+                              {item.body || item.slotKey}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="pt-1 border-t border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic(10);
+                          const next = !isNotifLogExpanded;
+                          if (next) {
+                            setNotificationLogs(getNotificationLog(10));
+                          }
+                          setIsNotifLogExpanded(next);
+                        }}
+                        className="text-[11px] font-bold text-gray-400 hover:text-gray-200 cursor-pointer"
+                      >
+                        {isNotifLogExpanded ? '▾ Hide last 10 events' : '▸ Last 10 events'}
+                      </button>
+                      {isNotifLogExpanded && (
+                        <div className="mt-1.5 space-y-0.5 max-h-32 overflow-y-auto font-mono text-[10px] text-gray-400">
+                          {notificationLogs.length === 0 ? (
+                            <div>No events recorded yet.</div>
+                          ) : (
+                            notificationLogs.map((ev, idx) => (
+                              <div key={`${ev.ts}-${idx}`} className="truncate">
+                                {formatHHMM(ev.ts)} [{ev.type}] {ev.detail}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                )}
-              </div>
-            )}
+                );
+              })()}
           </div>
         </div>
       )}
