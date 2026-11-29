@@ -13,6 +13,7 @@ export const MIN_LEAD_MS = 5000;
 const EXACT_ALARM_PROMPT_STORAGE_KEY = 'clash_planner_exact_alarm_prompt_ts_v1';
 const LEGACY_CAP_CLEANUP_STORAGE_KEY = 'clash_planner_legacy_cap_alarms_cleaned_v1';
 const EXACT_ALARM_PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const HELPER_CYCLE_MS = 24 * 60 * 60 * 1000;
 const MIN_SLOT_ID = 1000;
 const MAX_SLOT_ID = 1999990999;
 const SLOT_ID_RANGE = MAX_SLOT_ID - MIN_SLOT_ID + 1;
@@ -298,7 +299,7 @@ function formatOptionalLevel(targetLevel: number | null | undefined): string {
   return '';
 }
 
-function getHelperAvailableTimestamp(
+export function getHelperAvailableTimestamp(
   helper: HelperSlotSnapshot | null | undefined,
   assignedUpgradeFinishTimestamp: number | null | undefined,
   now: number
@@ -307,29 +308,37 @@ function getHelperAvailableTimestamp(
     !helper ||
     typeof helper.cooldownEndTime !== 'number' ||
     !Number.isFinite(helper.cooldownEndTime) ||
-    helper.cooldownEndTime <= now + MIN_LEAD_MS
+    helper.cooldownEndTime <= 0
   ) {
     return null;
   }
 
+  const baseCooldownEnd = Math.trunc(helper.cooldownEndTime);
   const isAssignedRecurrent =
     helper.assignedSlot !== null &&
     helper.assignedSlot !== undefined &&
     helper.recurrent !== false;
 
+  let effectiveAvailableTs = baseCooldownEnd;
+
   if (
     isAssignedRecurrent &&
     typeof assignedUpgradeFinishTimestamp === 'number' &&
     Number.isFinite(assignedUpgradeFinishTimestamp) &&
-    assignedUpgradeFinishTimestamp > now
+    assignedUpgradeFinishTimestamp > 0
   ) {
-    if (helper.cooldownEndTime > assignedUpgradeFinishTimestamp) {
-      return Math.trunc(helper.cooldownEndTime);
+    const finishTs = Math.trunc(assignedUpgradeFinishTimestamp);
+    if (baseCooldownEnd < finishTs) {
+      const cyclesToSkip = Math.ceil((finishTs - baseCooldownEnd) / HELPER_CYCLE_MS);
+      effectiveAvailableTs = baseCooldownEnd + cyclesToSkip * HELPER_CYCLE_MS;
     }
+  }
+
+  if (effectiveAvailableTs <= now + MIN_LEAD_MS) {
     return null;
   }
 
-  return Math.trunc(helper.cooldownEndTime);
+  return effectiveAvailableTs;
 }
 
 /**
@@ -394,7 +403,7 @@ export function buildDesiredNotifications(
         if (
           typeof b.finishEpochMs === 'number' &&
           Number.isFinite(b.finishEpochMs) &&
-          b.finishEpochMs > now
+          b.finishEpochMs > 0
         ) {
           builderFinishBySlot.set(b.slotIndex, Math.trunc(b.finishEpochMs));
         }
@@ -428,10 +437,9 @@ export function buildDesiredNotifications(
         Number.isFinite(account.labMain.remainingSeconds) &&
         account.labMain.remainingSeconds > 0;
       if (
-        hasRealRemaining &&
         typeof account.labMain.finishEpochMs === 'number' &&
         Number.isFinite(account.labMain.finishEpochMs) &&
-        account.labMain.finishEpochMs > now
+        account.labMain.finishEpochMs > 0
       ) {
         labMainFinishTs = Math.trunc(account.labMain.finishEpochMs);
       }
@@ -458,10 +466,9 @@ export function buildDesiredNotifications(
         Number.isFinite(account.labGoblin.remainingSeconds) &&
         account.labGoblin.remainingSeconds > 0;
       if (
-        hasRealRemaining &&
         typeof account.labGoblin.finishEpochMs === 'number' &&
         Number.isFinite(account.labGoblin.finishEpochMs) &&
-        account.labGoblin.finishEpochMs > now
+        account.labGoblin.finishEpochMs > 0
       ) {
         labGoblinFinishTs = Math.trunc(account.labGoblin.finishEpochMs);
       }

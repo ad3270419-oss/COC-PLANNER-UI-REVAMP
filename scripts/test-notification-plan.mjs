@@ -3,6 +3,7 @@ import {
   TEST_ALARM_ID,
   buildDesiredNotifications,
   executeSyncPassWithAdapter,
+  getHelperAvailableTimestamp,
   mergeQueuedForceFlag,
   planSync,
   syncAllNotifications,
@@ -424,5 +425,82 @@ function createMockAdapter(hooks = {}) {
     assert.equal(adapter.store.has(idA), true, 'A alarm must survive on D even with stale data');
     assert.equal(adapter.store.size, 3, 'All 3 non-active village alarms (A, B, C) survive');
     console.log('PASS PART 7 (h): A/B/C/D switching sequence with stale data preserves A, B, and C alarms');
+  }
+
+  // Recurrent Helper multi-day projection tests (Lab Assistant & Builder's Apprentice)
+  {
+    const HOUR = 3600 * 1000;
+    const DAY = 24 * HOUR;
+    const DAY1 = 1_800_000_000_000;
+    const FIRST_COOLDOWN = DAY1 + 24 * HOUR; // Day 2 10:00
+    const LAB_FINISH = DAY1 + 53 * HOUR; // Day 3 15:00 (29h after first cooldown -> 2 extra cycles)
+    const EXPECTED_FREE = FIRST_COOLDOWN + 2 * DAY; // Day 4 10:00
+
+    // 1) Synced on Day 1: schedules final helper-free alarm at Day 4 10:00
+    const account = {
+      id: 'v_lab',
+      name: 'Mini',
+      builders: [],
+      labMain: {
+        name: 'Balloon',
+        targetLevel: 11,
+        finishEpochMs: LAB_FINISH,
+        remainingSeconds: 53 * 3600,
+      },
+      labHelper: {
+        assignedSlot: 'main',
+        cooldownEndTime: FIRST_COOLDOWN,
+        recurrent: true,
+      },
+    };
+    const desiredDay1 = buildDesiredNotifications([account], DAY1);
+    const labHelperDay1 = desiredDay1.find((d) => d.slotKey === 'helper_lab');
+    assert.ok(labHelperDay1, 'helper_lab must be scheduled on Day 1 for multi-day recurrent upgrade');
+    assert.equal(labHelperDay1.finishEpochMs, EXPECTED_FREE);
+
+    // 2) Synced on Day 3 evening (AFTER lab already finished & Day-1 cooldownEndTime is stale in the past):
+    //    helper_lab alarm MUST still resolve to Day 4 10:00!
+    const day3Evening = LAB_FINISH + 2 * HOUR;
+    const desiredDay3 = buildDesiredNotifications([account], day3Evening);
+    const labHelperDay3 = desiredDay3.find((d) => d.slotKey === 'helper_lab');
+    assert.ok(labHelperDay3, 'helper_lab must still be scheduled after lab finishes while cooldown remains');
+    assert.equal(labHelperDay3.finishEpochMs, EXPECTED_FREE);
+    assert.equal(desiredDay3.find((d) => d.slotKey === 'lab_main'), undefined, 'finished lab_main must not reschedule');
+
+    // 3) Synced AFTER final helper-free time -> null (no stale alarm)
+    const desiredDay4Late = buildDesiredNotifications([account], EXPECTED_FREE + HOUR);
+    assert.equal(desiredDay4Late.find((d) => d.slotKey === 'helper_lab'), undefined);
+
+    // 4) Exact boundary: upgrade finishes at exact cooldownEndTime -> free at cooldownEndTime (0 extra cycles)
+    assert.equal(
+      getHelperAvailableTimestamp(
+        { assignedSlot: 'main', cooldownEndTime: FIRST_COOLDOWN, recurrent: true },
+        FIRST_COOLDOWN,
+        DAY1
+      ),
+      FIRST_COOLDOWN
+    );
+
+    // 5) Upgrade finishes 30m after cooldownEndTime -> helper starts 1 last session -> free 24h later
+    assert.equal(
+      getHelperAvailableTimestamp(
+        { assignedSlot: 0, cooldownEndTime: FIRST_COOLDOWN, recurrent: true },
+        FIRST_COOLDOWN + 30 * 60 * 1000,
+        DAY1
+      ),
+      FIRST_COOLDOWN + DAY
+    );
+
+    // 6) Non-recurrent (one-time) helper -> fires at first cooldownEndTime regardless of longer upgrade
+    assert.equal(
+      getHelperAvailableTimestamp(
+        { assignedSlot: 'main', cooldownEndTime: FIRST_COOLDOWN, recurrent: false },
+        LAB_FINISH,
+        DAY1
+      ),
+      FIRST_COOLDOWN
+    );
+
+    console.log('PASS HELPER: recurrent multi-day Lab/Builder helper projects to final free time before & after upgrade finish');
   }
 })();
