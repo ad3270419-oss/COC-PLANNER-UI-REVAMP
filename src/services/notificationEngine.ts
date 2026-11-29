@@ -11,6 +11,7 @@ export const TEST_ALARM_ID = 900001;
 export const MIN_LEAD_MS = 5000;
 
 const EXACT_ALARM_PROMPT_STORAGE_KEY = 'clash_planner_exact_alarm_prompt_ts_v1';
+const LEGACY_CAP_CLEANUP_STORAGE_KEY = 'clash_planner_legacy_cap_alarms_cleaned_v1';
 const EXACT_ALARM_PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const MIN_SLOT_ID = 1000;
 const MAX_SLOT_ID = 1999990999;
@@ -121,6 +122,7 @@ let latestQueuedForce = false;
 let latestQueuedFullCleanup = false;
 let latestQueuedActiveVillageId: string | null | undefined = undefined;
 let activeSyncPromise: Promise<void> | null = null;
+let hasCleanedLegacyCapacitorAlarms = false;
 
 export function isNativeNotificationPlatform(): boolean {
   try {
@@ -616,11 +618,155 @@ export interface LocalNotificationsAdapter {
   cancel(options: { notifications: Array<{ id: number }> }): Promise<unknown>;
 }
 
+export interface ClashAlarmBridgeApi {
+  scheduleBatch(itemsJson: string): string;
+  cancelBatch(idsJson: string): string | void;
+  getPending(): string;
+}
+
 const nativeLocalNotificationsAdapter: LocalNotificationsAdapter = {
   getPending: () => LocalNotifications.getPending(),
   schedule: (options) => LocalNotifications.schedule(options),
   cancel: (options) => LocalNotifications.cancel(options),
 };
+
+function getClashAlarmBridge(): ClashAlarmBridgeApi | null {
+  if (!isNativeNotificationPlatform()) return null;
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as unknown as { ClashAlarmBridge?: Partial<ClashAlarmBridgeApi> })
+    .ClashAlarmBridge;
+  if (
+    candidate &&
+    typeof candidate.scheduleBatch === 'function' &&
+    typeof candidate.cancelBatch === 'function' &&
+    typeof candidate.getPending === 'function'
+  ) {
+    return candidate as ClashAlarmBridgeApi;
+  }
+  return null;
+}
+
+function parseExtraObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function createClashAlarmBridgeAdapter(
+  bridge: ClashAlarmBridgeApi
+): LocalNotificationsAdapter {
+  return {
+    async getPending() {
+      const raw = bridge.getPending();
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) {
+        return { notifications: [] };
+      }
+      const notifications: PendingNotificationLike[] = [];
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const id = Number(rec.id);
+        if (!Number.isFinite(id)) continue;
+        notifications.push({
+          id,
+          title: typeof rec.title === 'string' ? rec.title : undefined,
+          extra: parseExtraObject(rec.extra ?? rec.extraJson),
+        });
+      }
+      return { notifications };
+    },
+    async schedule(options) {
+      const list = Array.isArray(options?.notifications) ? options.notifications : [];
+      if (list.length === 0) return;
+      const payload = list.map((n) => {
+        const at = n.schedule?.at;
+        const triggerAtMs =
+          at instanceof Date
+            ? at.getTime()
+            : typeof at === 'number' && Number.isFinite(at)
+            ? at
+            : Date.now();
+        return {
+          id: n.id,
+          title: typeof n.title === 'string' ? n.title : '',
+          body: typeof n.body === 'string' ? n.body : '',
+          triggerAtMs: Math.trunc(triggerAtMs),
+          extra: n.extra && typeof n.extra === 'object' ? n.extra : {},
+        };
+      });
+      const result = bridge.scheduleBatch(JSON.stringify(payload));
+      if (typeof result === 'string' && result !== 'OK') {
+        throw new Error(result);
+      }
+    },
+    async cancel(options) {
+      const list = Array.isArray(options?.notifications) ? options.notifications : [];
+      if (list.length === 0) return;
+      const ids = list
+        .map((n) => n?.id)
+        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id));
+      if (ids.length === 0) return;
+      const result = bridge.cancelBatch(JSON.stringify(ids));
+      if (typeof result === 'string' && result !== 'OK') {
+        throw new Error(result);
+      }
+    },
+  };
+}
+
+function getActiveNativeAdapter(): LocalNotificationsAdapter {
+  const bridge = getClashAlarmBridge();
+  return bridge ? createClashAlarmBridgeAdapter(bridge) : nativeLocalNotificationsAdapter;
+}
+
+async function cleanupLegacyCapacitorAlarmsOnce(): Promise<void> {
+  if (hasCleanedLegacyCapacitorAlarms) return;
+  try {
+    if (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(LEGACY_CAP_CLEANUP_STORAGE_KEY) === '1'
+    ) {
+      hasCleanedLegacyCapacitorAlarms = true;
+      return;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  try {
+    const legacyPending = await LocalNotifications.getPending();
+    const legacyList = Array.isArray(legacyPending?.notifications)
+      ? legacyPending.notifications
+      : [];
+    if (legacyList.length > 0) {
+      await LocalNotifications.cancel({
+        notifications: legacyList.map((n) => ({ id: n.id })),
+      });
+    }
+    hasCleanedLegacyCapacitorAlarms = true;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LEGACY_CAP_CLEANUP_STORAGE_KEY, '1');
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  } catch (err) {
+    logError('legacy Capacitor alarm cleanup failed', err);
+  }
+}
 
 function getPendingSignature(pending: PendingNotificationLike): string | null {
   const extra = pending.extra as Record<string, unknown> | null | undefined;
@@ -1056,10 +1202,19 @@ async function runSingleSyncPass(
       return;
     }
 
+    // One-time migration cleanup: cancel leftover legacy Capacitor alarms when ClashAlarmBridge is active
+    const alarmBridge = getClashAlarmBridge();
+    if (alarmBridge) {
+      await cleanupLegacyCapacitorAlarmsOnce();
+    }
+
     // (c)-(g) Execute diff, isolated schedule + verification, and safe orphan cancel
+    const activeAdapter = alarmBridge
+      ? createClashAlarmBridgeAdapter(alarmBridge)
+      : nativeLocalNotificationsAdapter;
     const result = await executeSyncPassWithAdapter(
       accounts,
-      nativeLocalNotificationsAdapter,
+      activeAdapter,
       options
     );
     if (!result) {
@@ -1139,7 +1294,7 @@ export function syncAllNotifications(
 export async function getPendingAlarmCount(): Promise<number> {
   if (!isNativeNotificationPlatform()) return 0;
   try {
-    const res = await LocalNotifications.getPending();
+    const res = await getActiveNativeAdapter().getPending();
     return Array.isArray(res?.notifications) ? res.notifications.length : 0;
   } catch (err) {
     logError('getPendingAlarmCount failed', err);
@@ -1170,7 +1325,7 @@ export async function scheduleTestAlarm(): Promise<Date | null> {
       sig: `${triggerEpochMs}|${title}|${body}`,
     };
 
-    const result = await scheduleWithFallback([testItem], nativeLocalNotificationsAdapter);
+    const result = await scheduleWithFallback([testItem], getActiveNativeAdapter());
     if (result.failedIds.length > 0) return null;
     return new Date(triggerEpochMs);
   } catch (err) {
