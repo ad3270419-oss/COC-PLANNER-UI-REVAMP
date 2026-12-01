@@ -1041,16 +1041,16 @@ export function saveGeneratedImageToDevice(payload: GeneratedWrappedImagePayload
   }
 
   // 2. Standard Browser & PWA Download
-  let objectUrl: string | null = null;
   try {
-    objectUrl = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.href = objectUrl;
+    link.href = url;
     link.download = fileName;
     link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 6000);
     return true;
   } catch {
     try {
@@ -1064,127 +1064,108 @@ export function saveGeneratedImageToDevice(payload: GeneratedWrappedImagePayload
     } catch {
       return false;
     }
-  } finally {
-    if (objectUrl) {
-      const urlToRevoke = objectUrl;
-      setTimeout(() => URL.revokeObjectURL(urlToRevoke), 6000);
-    }
   }
 }
 
 export async function triggerClashWrappedImageExport(params: {
   cardElement: HTMLElement | null;
-  getCardElement?: () => HTMLElement | null;
   accountName: string;
   playerTag?: string;
   townHallLevel?: number;
   monthData: MonthUpgradeHistoryData;
 }): Promise<GeneratedWrappedImagePayload | null> {
-  const { cardElement, getCardElement, accountName, playerTag, townHallLevel, monthData } = params;
+  const { cardElement, accountName, playerTag, townHallLevel, monthData } = params;
   let canvas: HTMLCanvasElement | null = null;
-  let fallbackCanvas: HTMLCanvasElement | null = null;
 
+  // Primary Renderer: Direct 3x Retina 2D Canvas Engine (guarantees symmetrical 3-column grid,
+  // aspect-ratio-preserved CoC icons, and zero html2canvas text baseline clipping on mobile)
   try {
-    // Primary Renderer: Direct 3x Retina 2D Canvas Engine (guarantees symmetrical 3-column grid,
-    // aspect-ratio-preserved CoC icons, and zero html2canvas text baseline clipping on mobile)
-    try {
-      canvas = await renderVisualWrappedCanvasWithIcons({
-        accountName,
-        playerTag,
-        townHallLevel,
-        monthData,
-      });
-    } catch {
-      canvas = null;
-    }
+    canvas = await renderVisualWrappedCanvasWithIcons({
+      accountName,
+      playerTag,
+      townHallLevel,
+      monthData,
+    });
+  } catch {
+    canvas = null;
+  }
 
-    // Fallback to html2canvas only if direct canvas rendering ever fails
-    const resolvedCardElement = getCardElement ? getCardElement() : cardElement;
-    if (!canvas && resolvedCardElement) {
-      const html2canvasFn = await ensureHtml2CanvasLoaded();
-      if (html2canvasFn) {
-        try {
-          await inlineAllImagesInContainer(resolvedCardElement);
-          canvas = await html2canvasFn(resolvedCardElement, {
-            backgroundColor: '#0B0E14',
-            scale: 3,
-            useCORS: true,
-            allowTaint: false,
-            logging: false,
-            onclone: (clonedDoc: Document, clonedEl: HTMLElement) => {
-              sanitizeClonedDocumentForHtml2Canvas(clonedDoc, clonedEl);
-            },
-          });
-        } catch {
-          canvas = null;
-        }
-      }
-    }
-
-    if (!canvas) {
-      return null;
-    }
-
-    const safeAccount = (accountName || 'Village').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const safeMonth = monthData.monthLabel.replace(/\s+/g, '_');
-    const fileName = `Clash_Wrapped_${safeAccount}_${safeMonth}.png`;
-
-    let dataUrl = '';
-    try {
-      dataUrl = canvas.toDataURL('image/png');
-    } catch {
-      fallbackCanvas = await renderVisualWrappedCanvasWithIcons({
-        accountName,
-        playerTag,
-        townHallLevel,
-        monthData,
-      });
-      dataUrl = fallbackCanvas.toDataURL('image/png');
-    }
-
-    const blob = dataUrlToBlob(dataUrl);
-    const file = new File([blob], fileName, { type: 'image/png' });
-
-    let savedViaNativeBridge = false;
-    if (
-      typeof window !== 'undefined' &&
-      window.ClashWidgetBridge &&
-      typeof window.ClashWidgetBridge.saveImageToGallery === 'function'
-    ) {
+  // Fallback to html2canvas only if direct canvas rendering ever fails
+  if (!canvas && cardElement) {
+    const html2canvasFn = await ensureHtml2CanvasLoaded();
+    if (html2canvasFn) {
       try {
-        savedViaNativeBridge = Boolean(
-          window.ClashWidgetBridge.saveImageToGallery(dataUrl, fileName)
-        );
+        await inlineAllImagesInContainer(cardElement);
+        canvas = await html2canvasFn(cardElement, {
+          backgroundColor: '#0B0E14',
+          scale: 3,
+          useCORS: true,
+          allowTaint: false,
+          logging: false,
+          onclone: (clonedDoc: Document, clonedEl: HTMLElement) => {
+            sanitizeClonedDocumentForHtml2Canvas(clonedDoc, clonedEl);
+          },
+        });
       } catch {
-        savedViaNativeBridge = false;
+        canvas = null;
       }
-    } else {
-      saveGeneratedImageToDevice({
-        dataUrl,
-        blob,
-        file,
-        fileName,
-        savedViaNativeBridge: false,
-      });
     }
+  }
 
-    return {
+  if (!canvas) {
+    return null;
+  }
+
+  const safeAccount = (accountName || 'Village').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeMonth = monthData.monthLabel.replace(/\s+/g, '_');
+  const fileName = `Clash_Wrapped_${safeAccount}_${safeMonth}.png`;
+
+  let dataUrl = '';
+  try {
+    dataUrl = canvas.toDataURL('image/png');
+  } catch {
+    const fallbackCanvas = await renderVisualWrappedCanvasWithIcons({
+      accountName,
+      playerTag,
+      townHallLevel,
+      monthData,
+    });
+    dataUrl = fallbackCanvas.toDataURL('image/png');
+  }
+
+  const blob = dataUrlToBlob(dataUrl);
+  const file = new File([blob], fileName, { type: 'image/png' });
+
+  let savedViaNativeBridge = false;
+  if (
+    typeof window !== 'undefined' &&
+    window.ClashWidgetBridge &&
+    typeof window.ClashWidgetBridge.saveImageToGallery === 'function'
+  ) {
+    try {
+      savedViaNativeBridge = Boolean(
+        window.ClashWidgetBridge.saveImageToGallery(dataUrl, fileName)
+      );
+    } catch {
+      savedViaNativeBridge = false;
+    }
+  } else {
+    saveGeneratedImageToDevice({
       dataUrl,
       blob,
       file,
       fileName,
-      savedViaNativeBridge,
-    };
-  } finally {
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    if (fallbackCanvas) {
-      fallbackCanvas.width = 0;
-      fallbackCanvas.height = 0;
-    }
+      savedViaNativeBridge: false,
+    });
   }
+
+  return {
+    dataUrl,
+    blob,
+    file,
+    fileName,
+    savedViaNativeBridge,
+  };
 }
 
 /**
@@ -1290,8 +1271,6 @@ export const WrappedImageSaveModal: React.FC<{
           <img
             src={payload.dataUrl}
             alt="Clash Wrapped Preview"
-            loading="lazy"
-            decoding="async"
             className="w-full h-auto rounded-xl object-contain"
           />
         </div>
@@ -1354,8 +1333,6 @@ const InlineResolvedIcon: React.FC<{
     <img
       src={sources[idx]}
       alt={name}
-      loading="lazy"
-      decoding="async"
       className={className || 'w-5 h-5 inline object-contain shrink-0'}
       onError={() => {
         if (idx + 1 < sources.length) {
@@ -1663,7 +1640,6 @@ export const FiveMonthUpgradeHistory: React.FC<FiveMonthUpgradeHistoryProps> = (
     try {
       const payload = await triggerClashWrappedImageExport({
         cardElement: wrappedCardRef.current,
-        getCardElement: () => wrappedCardRef.current,
         accountName,
         playerTag,
         townHallLevel,
@@ -1679,24 +1655,20 @@ export const FiveMonthUpgradeHistory: React.FC<FiveMonthUpgradeHistoryProps> = (
 
   return (
     <div className="space-y-4">
-      {/* Offscreen Infographic Card mounted ONLY during export to free DOM/bitmap RAM when idle */}
-      {isExportingImage && (
-        <ClashWrappedInfographicCard
-          ref={wrappedCardRef}
-          accountName={accountName}
-          playerTag={playerTag}
-          townHallLevel={townHallLevel}
-          monthData={activeMonthData}
-        />
-      )}
+      {/* Hidden Compact Infographic Card ("CLASH WRAPPED") for Export */}
+      <ClashWrappedInfographicCard
+        ref={wrappedCardRef}
+        accountName={accountName}
+        playerTag={playerTag}
+        townHallLevel={townHallLevel}
+        monthData={activeMonthData}
+      />
 
       {/* On-Device Save & Share Modal for Installed APK / PWA */}
-      {generatedWrappedPayload && (
-        <WrappedImageSaveModal
-          payload={generatedWrappedPayload}
-          onClose={() => setGeneratedWrappedPayload(null)}
-        />
-      )}
+      <WrappedImageSaveModal
+        payload={generatedWrappedPayload}
+        onClose={() => setGeneratedWrappedPayload(null)}
+      />
 
       {/* Top Bar: Back to Monthly Progress Option + Save as Image / Share Button */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1818,8 +1790,6 @@ export const FiveMonthUpgradeHistory: React.FC<FiveMonthUpgradeHistoryProps> = (
                         <img
                           src={potion.iconSrc}
                           alt={potion.name}
-                          loading="lazy"
-                          decoding="async"
                           className="w-full h-full object-contain"
                           onError={(e) => {
                             (e.currentTarget as HTMLImageElement).style.display = 'none';

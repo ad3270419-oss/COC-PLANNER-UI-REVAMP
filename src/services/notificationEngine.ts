@@ -3,91 +3,17 @@ import {
   LocalNotifications,
   type LocalNotificationSchema,
 } from '@capacitor/local-notifications';
-import {
-  CATCHUP_NOTIFICATION_ID,
-  CHANNEL_ID,
-  CHANNEL_NAME,
-  HELPER_CYCLE_MS,
-  HISTORY_RETENTION_MS,
-  LATE_DELIVERY_WINDOW_MS,
-  MIN_LEAD_MS,
-  MISSED_GRACE_MS,
-  SMALL_ICON,
-  TEST_ALARM_ID,
-  allocateUniqueId,
-  classifyRecordsAtTime,
-  formatClockHHMM,
-  formatLateAlertBody,
-  formatMissedCatchupSummary,
-  getHelperAvailableTimestamp,
-  getSlotNotificationId,
-  isReservedAlarmId,
-  planAlerts,
-  planSyncNative,
-  sanitizeUpgradeName,
-  type AccountSnapshot,
-  type AlarmRecordState,
-  type AlertKind,
-  type AlertSpec,
-  type HelperSlotSnapshot,
-  type LateClassification,
-  type MissedAlertItem,
-  type NativeAlarmRecord,
-  type NativeLogEvent,
-  type NativeSyncMeta,
-  type NativeSyncPlan,
-  type NativeSyncReport,
-  type NotificationHealthSnapshot,
-  type PerRecordSyncResult,
-  type SyncMode,
-  type UpgradeSlotSnapshot,
-} from './notificationPlanner';
 
-export {
-  CATCHUP_NOTIFICATION_ID,
-  CHANNEL_ID,
-  CHANNEL_NAME,
-  HELPER_CYCLE_MS,
-  HISTORY_RETENTION_MS,
-  LATE_DELIVERY_WINDOW_MS,
-  MIN_LEAD_MS,
-  MISSED_GRACE_MS,
-  SMALL_ICON,
-  TEST_ALARM_ID,
-  allocateUniqueId,
-  classifyRecordsAtTime,
-  formatClockHHMM,
-  formatLateAlertBody,
-  formatMissedCatchupSummary,
-  getHelperAvailableTimestamp,
-  getSlotNotificationId,
-  isReservedAlarmId,
-  planAlerts,
-  planSyncNative,
-  sanitizeUpgradeName,
-  type AccountSnapshot,
-  type AlarmRecordState,
-  type AlertKind,
-  type AlertSpec,
-  type HelperSlotSnapshot,
-  type LateClassification,
-  type MissedAlertItem,
-  type NativeAlarmRecord,
-  type NativeLogEvent,
-  type NativeSyncMeta,
-  type NativeSyncPlan,
-  type NativeSyncReport,
-  type NotificationHealthSnapshot,
-  type PerRecordSyncResult,
-  type SyncMode,
-  type UpgradeSlotSnapshot,
-};
+export const CHANNEL_ID = 'clash_alerts_v2';
+export const CHANNEL_NAME = 'Upgrade Reminders';
+export const SMALL_ICON = 'ic_stat_clash';
+export const TEST_ALARM_ID = 900001;
+export const MIN_LEAD_MS = 5000;
+export const HELPER_CYCLE_MS = 24 * 60 * 60 * 1000;
 
 const EXACT_ALARM_PROMPT_STORAGE_KEY = 'clash_planner_exact_alarm_prompt_ts_v1';
-const LEGACY_CAP_CLEANUP_STORAGE_KEY = 'clash_planner_legacy_cap_alarms_cleaned_v1';
 const EXACT_ALARM_PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const LAST_REPORT_STORAGE_KEY = 'clash_planner_notif_last_report_v1';
-export const LAST_LAUNCH_REPORT_STORAGE_KEY = 'clash_planner_notif_last_launch_report_v1';
 
 export type PermissionTriState = 'granted' | 'denied' | 'unknown';
 export type NotificationDisplayStatus = PermissionTriState | 'blocked';
@@ -97,16 +23,41 @@ export interface NotificationPermissionResult {
   exact: PermissionTriState;
 }
 
+export interface UpgradeSlotSnapshot {
+  slotIndex?: number;
+  name?: string | null;
+  targetLevel?: number | null;
+  finishEpochMs?: number | null;
+  remainingSeconds?: number | null;
+  isActive?: boolean;
+}
+
+export interface HelperSlotSnapshot {
+  assignedSlot?: number | 'main' | 'goblin' | null;
+  cooldownEndTime?: number | null;
+  recurrent?: boolean;
+}
+
+export interface AccountSnapshot {
+  id: string;
+  name: string;
+  builders: UpgradeSlotSnapshot[];
+  labMain?: UpgradeSlotSnapshot | null;
+  labGoblin?: UpgradeSlotSnapshot | null;
+  petMain?: UpgradeSlotSnapshot | null;
+  builderBoostEndTime?: number | null;
+  labBoostEndTime?: number | null;
+  petBoostEndTime?: number | null;
+  builderHelper?: HelperSlotSnapshot | null;
+  labHelper?: HelperSlotSnapshot | null;
+}
+
 export interface NotificationSyncReport {
   at: number;
-  mode?: SyncMode;
   scheduled: number;
   cancelled: number;
   failed: number;
   missing: number;
-  lateDelivered?: number;
-  missedMarked?: number;
-  suspiciousShrink?: boolean;
   cancelledVillages: string[];
   errors?: string[];
 }
@@ -119,8 +70,6 @@ export interface NotificationStatusSnapshot {
   desiredCount: number;
   lastError: string | null;
   lastReport: NotificationSyncReport | null;
-  lastLaunchReport: NotificationSyncReport | null;
-  health: NotificationHealthSnapshot | null;
 }
 
 export interface DesiredNotificationItem {
@@ -145,7 +94,6 @@ export interface SyncPlan {
 }
 
 export interface SyncNotificationOptions {
-  mode?: SyncMode;
   force?: boolean;
   activeVillageId?: string | null;
   fullCleanup?: boolean;
@@ -161,18 +109,10 @@ export interface LocalNotificationsAdapter {
   cancel(options: { notifications: Array<{ id: number }> }): Promise<unknown>;
 }
 
-export interface ClashAlarmBridgeApi {
-  syncAll?(specsJson: string, metaJson: string): string;
-  getHealth?(): string;
-  getMissed?(): string;
-  ackMissed?(idsJson: string): string;
-  getLog?(limit: number): string;
-  scheduleTest?(): string;
-  postCatchup?(title: string, body: string): string;
-  cancelAll_legacy_migration?(): string;
-  scheduleBatch(itemsJson: string): string;
-  cancelBatch(idsJson: string): string | void;
-  getPending(): string;
+export interface ExecuteSyncResult {
+  report: NotificationSyncReport;
+  desiredCount: number;
+  scheduledOk: boolean;
 }
 
 let cachedDisplayPermission: NotificationDisplayStatus = 'unknown';
@@ -182,19 +122,16 @@ let lastForcedRegisterAt: number | null = null;
 let lastDesiredCount = 0;
 let lastError: string | null = null;
 let lastSyncReport: NotificationSyncReport | null = null;
-let lastLaunchReport: NotificationSyncReport | null = null;
-let hasLoadedReportsFromStorage = false;
-let cachedHealth: NotificationHealthSnapshot | null = null;
-let recentMissedBannerItems: MissedAlertItem[] = [];
+let hasLoadedReportFromStorage = false;
 const knownVillageNamesById = new Map<string, string>();
 let inFlightPermissionRequest: Promise<NotificationPermissionResult> | null = null;
 
 let isSyncRunning = false;
 let latestQueuedAccounts: AccountSnapshot[] | null = null;
-let latestQueuedMode: SyncMode | null = null;
+let latestQueuedForce = false;
+let latestQueuedFullCleanup = false;
 let latestQueuedActiveVillageId: string | null | undefined = undefined;
 let activeSyncPromise: Promise<void> | null = null;
-let hasCleanedLegacyCapacitorAlarms = false;
 
 export function isNativeNotificationPlatform(): boolean {
   try {
@@ -239,25 +176,83 @@ function recordExactAlarmPromptTimestamp(): void {
   }
 }
 
-function getClashAlarmBridge(): ClashAlarmBridgeApi | null {
-  if (!isNativeNotificationPlatform()) return null;
-  if (typeof window === 'undefined') return null;
-  const candidate = (window as unknown as { ClashAlarmBridge?: Partial<ClashAlarmBridgeApi> })
-    .ClashAlarmBridge;
-  if (
-    candidate &&
-    typeof candidate.scheduleBatch === 'function' &&
-    typeof candidate.cancelBatch === 'function' &&
-    typeof candidate.getPending === 'function'
-  ) {
-    return candidate as ClashAlarmBridgeApi;
+/**
+ * Deterministic positive 32-bit integer ID in [1000, 1_999_990_999],
+ * avoiding TEST_ALARM_ID.
+ */
+export function getSlotNotificationId(villageId: string, slotKey: string): number {
+  const input = `${villageId}::${slotKey}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
   }
-  return null;
+  const unsigned = hash >>> 0;
+  let id = 1000 + (unsigned % 1_999_990_000);
+  if (id === TEST_ALARM_ID) {
+    id += 1;
+  }
+  return id;
+}
+
+const GENERIC_PLACEHOLDER_PATTERNS: RegExp[] = [
+  /^builder\s*\d*(\s+upgrade)?$/i,
+  /^slot\s*\d+$/i,
+  /^lab(\s+research|\s+upgrade)?$/i,
+  /^goblin\s+(lab|research|builder)(\s+upgrade)?$/i,
+  /^pet(\s+house)?(\s+upgrade)?$/i,
+  /^upgrade\s*\d*$/i,
+];
+
+export function sanitizeUpgradeName(rawName: string | null | undefined): string | null {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  for (const pattern of GENERIC_PLACEHOLDER_PATTERNS) {
+    if (pattern.test(trimmed)) return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the timestamp when a Builder's Apprentice or Lab Assistant will truly
+ * become free & ready to reassign. For recurrent helpers assigned to a multi-day
+ * upgrade, projects forward in 24h cycles until after the assigned upgrade completes.
+ */
+export function getHelperAvailableTimestamp(
+  helper: HelperSlotSnapshot | null | undefined,
+  assignedUpgradeFinishTimestamp: number | null | undefined,
+  now = Date.now()
+): number | null {
+  if (
+    !helper ||
+    typeof helper.cooldownEndTime !== 'number' ||
+    !Number.isFinite(helper.cooldownEndTime)
+  ) {
+    return null;
+  }
+
+  let freeTs = Math.trunc(helper.cooldownEndTime);
+
+  if (
+    helper.recurrent === true &&
+    typeof assignedUpgradeFinishTimestamp === 'number' &&
+    Number.isFinite(assignedUpgradeFinishTimestamp) &&
+    assignedUpgradeFinishTimestamp > freeTs
+  ) {
+    const cyclesToSkip = Math.ceil((assignedUpgradeFinishTimestamp - freeTs) / HELPER_CYCLE_MS);
+    freeTs += cyclesToSkip * HELPER_CYCLE_MS;
+  }
+
+  if (freeTs <= now + MIN_LEAD_MS) {
+    return null;
+  }
+
+  return freeTs;
 }
 
 /**
  * Ensures the Android high-importance notification channel exists.
- * Capacitor LocalNotifications is kept only for channel & permission calls.
  */
 export async function ensureChannel(): Promise<void> {
   if (!isNativeNotificationPlatform()) return;
@@ -338,23 +333,250 @@ export async function ensureNotificationPermissions(): Promise<NotificationPermi
   }
 }
 
-/**
- * Adapter over Layer 1 planAlerts returning the legacy DesiredNotificationItem shape
- * used by existing tests in scripts/test-notification-plan.mjs.
- */
+function makeDesiredItem(
+  villageId: string,
+  slotKey: string,
+  title: string,
+  body: string,
+  finishEpochMs: number
+): DesiredNotificationItem {
+  const truncatedFinish = Math.trunc(finishEpochMs);
+  return {
+    id: getSlotNotificationId(villageId, slotKey),
+    villageId,
+    slotKey,
+    title,
+    body,
+    finishEpochMs: truncatedFinish,
+    sig: `${truncatedFinish}|${title}|${body}`,
+  };
+}
+
+function formatTargetLevelSuffix(targetLevel: number | null | undefined): string {
+  if (typeof targetLevel === 'number' && Number.isFinite(targetLevel) && targetLevel > 0) {
+    return ` (LVL ${Math.trunc(targetLevel)})`;
+  }
+  return '';
+}
+
 export function buildDesiredNotifications(
   accounts: AccountSnapshot[],
   now = Date.now()
 ): DesiredNotificationItem[] {
-  return planAlerts(accounts, now).map((spec) => ({
-    id: spec.id,
-    villageId: spec.villageId,
-    slotKey: spec.slotKey,
-    title: spec.title,
-    body: spec.body,
-    finishEpochMs: spec.triggerAt,
-    sig: spec.sig,
-  }));
+  if (!Array.isArray(accounts) || accounts.length === 0) {
+    return [];
+  }
+
+  const desired: DesiredNotificationItem[] = [];
+  const seenIds = new Set<number>();
+
+  const pushUnique = (item: DesiredNotificationItem) => {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      desired.push(item);
+    }
+  };
+
+  for (const account of accounts) {
+    if (!account || typeof account.id !== 'string' || !account.id.trim()) continue;
+    const villageId = account.id.trim();
+    const villageName =
+      typeof account.name === 'string' && account.name.trim() ? account.name.trim() : 'Village';
+
+    const builders = Array.isArray(account.builders) ? account.builders : [];
+    for (let i = 0; i < builders.length; i++) {
+      const slot = builders[i];
+      if (!slot || slot.isActive === false) continue;
+      if (typeof slot.finishEpochMs !== 'number' || !Number.isFinite(slot.finishEpochMs)) continue;
+      if (slot.finishEpochMs <= now + MIN_LEAD_MS) continue;
+
+      const slotIndex =
+        typeof slot.slotIndex === 'number' && Number.isFinite(slot.slotIndex)
+          ? Math.trunc(slot.slotIndex)
+          : i;
+      const cleanName = sanitizeUpgradeName(slot.name);
+      const lvl = formatTargetLevelSuffix(slot.targetLevel);
+      const title = `🔨 Builder Alert • ${villageName}`;
+      const body = cleanName
+        ? `${villageName}: ${cleanName}${lvl} upgrade completed! Builder is now free.`
+        : `${villageName}: Builder ${slotIndex + 1} upgrade finished!`;
+
+      pushUnique(makeDesiredItem(villageId, `builder_${slotIndex}`, title, body, slot.finishEpochMs));
+    }
+
+    if (
+      account.labMain &&
+      account.labMain.isActive !== false &&
+      typeof account.labMain.finishEpochMs === 'number' &&
+      Number.isFinite(account.labMain.finishEpochMs) &&
+      account.labMain.finishEpochMs > now + MIN_LEAD_MS
+    ) {
+      const cleanName = sanitizeUpgradeName(account.labMain.name);
+      const lvl = formatTargetLevelSuffix(account.labMain.targetLevel);
+      const title = `⚗️ Laboratory Alert • ${villageName}`;
+      const body = cleanName
+        ? `${villageName}: ${cleanName}${lvl} research finished!`
+        : `${villageName}: Laboratory research finished!`;
+      pushUnique(
+        makeDesiredItem(villageId, 'lab_main', title, body, account.labMain.finishEpochMs)
+      );
+    }
+
+    if (
+      account.labGoblin &&
+      account.labGoblin.isActive !== false &&
+      typeof account.labGoblin.finishEpochMs === 'number' &&
+      Number.isFinite(account.labGoblin.finishEpochMs) &&
+      account.labGoblin.finishEpochMs > now + MIN_LEAD_MS
+    ) {
+      const cleanName = sanitizeUpgradeName(account.labGoblin.name);
+      const lvl = formatTargetLevelSuffix(account.labGoblin.targetLevel);
+      const title = `👺 Goblin Research • ${villageName}`;
+      const body = cleanName
+        ? `${villageName}: ${cleanName}${lvl} goblin research finished!`
+        : `${villageName}: Goblin researcher finished!`;
+      pushUnique(
+        makeDesiredItem(villageId, 'lab_goblin', title, body, account.labGoblin.finishEpochMs)
+      );
+    }
+
+    if (
+      account.petMain &&
+      account.petMain.isActive !== false &&
+      typeof account.petMain.finishEpochMs === 'number' &&
+      Number.isFinite(account.petMain.finishEpochMs) &&
+      account.petMain.finishEpochMs > now + MIN_LEAD_MS
+    ) {
+      const cleanName = sanitizeUpgradeName(account.petMain.name);
+      const lvl = formatTargetLevelSuffix(account.petMain.targetLevel);
+      const title = `🐾 Pet House Alert • ${villageName}`;
+      const body = cleanName
+        ? `${villageName}: ${cleanName}${lvl} upgrade finished!`
+        : `${villageName}: Pet House upgrade finished!`;
+      pushUnique(
+        makeDesiredItem(villageId, 'pet_main', title, body, account.petMain.finishEpochMs)
+      );
+    }
+
+    if (
+      typeof account.builderBoostEndTime === 'number' &&
+      Number.isFinite(account.builderBoostEndTime) &&
+      account.builderBoostEndTime > now + MIN_LEAD_MS
+    ) {
+      pushUnique(
+        makeDesiredItem(
+          villageId,
+          'boost_builder',
+          `⚡ Builder Boost Ended • ${villageName}`,
+          `${villageName}: Builder Potion boost has ended!`,
+          account.builderBoostEndTime
+        )
+      );
+    }
+
+    if (
+      typeof account.labBoostEndTime === 'number' &&
+      Number.isFinite(account.labBoostEndTime) &&
+      account.labBoostEndTime > now + MIN_LEAD_MS
+    ) {
+      pushUnique(
+        makeDesiredItem(
+          villageId,
+          'boost_lab',
+          `⚡ Research Boost Ended • ${villageName}`,
+          `${villageName}: Research Potion boost has ended!`,
+          account.labBoostEndTime
+        )
+      );
+    }
+
+    if (
+      typeof account.petBoostEndTime === 'number' &&
+      Number.isFinite(account.petBoostEndTime) &&
+      account.petBoostEndTime > now + MIN_LEAD_MS
+    ) {
+      pushUnique(
+        makeDesiredItem(
+          villageId,
+          'boost_pet',
+          `⚡ Pet Boost Ended • ${villageName}`,
+          `${villageName}: Pet Potion boost has ended!`,
+          account.petBoostEndTime
+        )
+      );
+    }
+
+    if (account.builderHelper) {
+      let assignedBuilderFinish: number | null = null;
+      if (typeof account.builderHelper.assignedSlot === 'number') {
+        const slotIdx = account.builderHelper.assignedSlot;
+        const matchedBuilder =
+          builders.find((b) => b?.slotIndex === slotIdx) ?? builders[slotIdx] ?? null;
+        if (
+          matchedBuilder &&
+          typeof matchedBuilder.finishEpochMs === 'number' &&
+          Number.isFinite(matchedBuilder.finishEpochMs)
+        ) {
+          assignedBuilderFinish = matchedBuilder.finishEpochMs;
+        }
+      }
+      const builderHelperFreeTs = getHelperAvailableTimestamp(
+        account.builderHelper,
+        assignedBuilderFinish,
+        now
+      );
+      if (builderHelperFreeTs !== null) {
+        pushUnique(
+          makeDesiredItem(
+            villageId,
+            'helper_builder',
+            `🧑‍🔧 Builder's Apprentice Ready • ${villageName}`,
+            `${villageName}: Builder's Apprentice is now free and ready to assign!`,
+            builderHelperFreeTs
+          )
+        );
+      }
+    }
+
+    if (account.labHelper) {
+      let assignedLabFinish: number | null = null;
+      if (account.labHelper.assignedSlot === 'goblin') {
+        if (
+          account.labGoblin &&
+          typeof account.labGoblin.finishEpochMs === 'number' &&
+          Number.isFinite(account.labGoblin.finishEpochMs)
+        ) {
+          assignedLabFinish = account.labGoblin.finishEpochMs;
+        }
+      } else if (account.labHelper.assignedSlot === 'main') {
+        if (
+          account.labMain &&
+          typeof account.labMain.finishEpochMs === 'number' &&
+          Number.isFinite(account.labMain.finishEpochMs)
+        ) {
+          assignedLabFinish = account.labMain.finishEpochMs;
+        }
+      }
+      const labHelperFreeTs = getHelperAvailableTimestamp(
+        account.labHelper,
+        assignedLabFinish,
+        now
+      );
+      if (labHelperFreeTs !== null) {
+        pushUnique(
+          makeDesiredItem(
+            villageId,
+            'helper_lab',
+            `🧪 Lab Assistant Ready • ${villageName}`,
+            `${villageName}: Lab Assistant is now free and ready to assign!`,
+            labHelperFreeTs
+          )
+        );
+      }
+    }
+  }
+
+  return desired;
 }
 
 function toNotificationSchema(item: DesiredNotificationItem): LocalNotificationSchema {
@@ -376,129 +598,11 @@ function toNotificationSchema(item: DesiredNotificationItem): LocalNotificationS
   };
 }
 
-function parseExtraObject(raw: unknown): Record<string, unknown> | null {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
-  }
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-export function createClashAlarmBridgeAdapter(
-  bridge: ClashAlarmBridgeApi
-): LocalNotificationsAdapter {
-  return {
-    async getPending() {
-      const raw = bridge.getPending();
-      const parsed: unknown = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(parsed)) {
-        return { notifications: [] };
-      }
-      const notifications: PendingNotificationLike[] = [];
-      for (const entry of parsed) {
-        if (!entry || typeof entry !== 'object') continue;
-        const rec = entry as Record<string, unknown>;
-        const id = Number(rec.id);
-        if (!Number.isFinite(id)) continue;
-        notifications.push({
-          id,
-          title: typeof rec.title === 'string' ? rec.title : undefined,
-          extra: parseExtraObject(rec.extra ?? rec.extraJson),
-        });
-      }
-      return { notifications };
-    },
-    async schedule(options) {
-      const list = Array.isArray(options?.notifications) ? options.notifications : [];
-      if (list.length === 0) return;
-      const payload = list.map((n) => {
-        const at = n.schedule?.at;
-        const triggerAtMs =
-          at instanceof Date
-            ? at.getTime()
-            : typeof at === 'number' && Number.isFinite(at)
-            ? at
-            : Date.now();
-        return {
-          id: n.id,
-          title: typeof n.title === 'string' ? n.title : '',
-          body: typeof n.body === 'string' ? n.body : '',
-          triggerAtMs: Math.trunc(triggerAtMs),
-          extra: n.extra && typeof n.extra === 'object' ? n.extra : {},
-        };
-      });
-      const result = bridge.scheduleBatch(JSON.stringify(payload));
-      if (typeof result === 'string' && result !== 'OK') {
-        throw new Error(result);
-      }
-    },
-    async cancel(options) {
-      const list = Array.isArray(options?.notifications) ? options.notifications : [];
-      if (list.length === 0) return;
-      const ids = list
-        .map((n) => n?.id)
-        .filter((id): id is number => typeof id === 'number' && Number.isFinite(id));
-      if (ids.length === 0) return;
-      const result = bridge.cancelBatch(JSON.stringify(ids));
-      if (typeof result === 'string' && result !== 'OK') {
-        throw new Error(result);
-      }
-    },
-  };
-}
-
-/**
- * Layer 8 one-time migration: cancels any leftover Capacitor-scheduled alarms
- * once (guarded by localStorage flag) so only the native engine schedules alerts.
- */
-async function cleanupLegacyCapacitorAlarmsOnce(bridge: ClashAlarmBridgeApi): Promise<void> {
-  if (hasCleanedLegacyCapacitorAlarms) return;
-  try {
-    if (
-      typeof localStorage !== 'undefined' &&
-      localStorage.getItem(LEGACY_CAP_CLEANUP_STORAGE_KEY) === '1'
-    ) {
-      hasCleanedLegacyCapacitorAlarms = true;
-      return;
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-
-  try {
-    const legacyPending = await LocalNotifications.getPending();
-    const legacyList = Array.isArray(legacyPending?.notifications)
-      ? legacyPending.notifications
-      : [];
-    if (legacyList.length > 0) {
-      await LocalNotifications.cancel({
-        notifications: legacyList.map((n) => ({ id: n.id })),
-      });
-    }
-    if (typeof bridge.cancelAll_legacy_migration === 'function') {
-      bridge.cancelAll_legacy_migration();
-    }
-    hasCleanedLegacyCapacitorAlarms = true;
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(LEGACY_CAP_CLEANUP_STORAGE_KEY, '1');
-      }
-    } catch {
-      // Ignore storage write errors
-    }
-  } catch (err) {
-    logError('legacy Capacitor alarm cleanup failed', err);
-  }
-}
+const defaultLocalNotificationsAdapter: LocalNotificationsAdapter = {
+  getPending: () => LocalNotifications.getPending(),
+  schedule: (options) => LocalNotifications.schedule(options),
+  cancel: (options) => LocalNotifications.cancel(options),
+};
 
 function getPendingSignature(pending: PendingNotificationLike): string | null {
   const extra = pending.extra as Record<string, unknown> | null | undefined;
@@ -527,10 +631,10 @@ function extractVillageNameFromTitle(title: string | undefined): string | null {
   return null;
 }
 
-function loadReportFromKey(storageKey: string): NotificationSyncReport | null {
+function loadReportFromStorage(): NotificationSyncReport | null {
   try {
     if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(storageKey);
+    const raw = localStorage.getItem(LAST_REPORT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<NotificationSyncReport> | null;
     if (
@@ -546,16 +650,10 @@ function loadReportFromKey(storageKey: string): NotificationSyncReport | null {
     }
     return {
       at: parsed.at,
-      ...(parsed.mode ? { mode: parsed.mode } : {}),
       scheduled: parsed.scheduled,
       cancelled: parsed.cancelled,
       failed: parsed.failed,
       missing: parsed.missing,
-      ...(typeof parsed.lateDelivered === 'number' ? { lateDelivered: parsed.lateDelivered } : {}),
-      ...(typeof parsed.missedMarked === 'number' ? { missedMarked: parsed.missedMarked } : {}),
-      ...(typeof parsed.suspiciousShrink === 'boolean'
-        ? { suspiciousShrink: parsed.suspiciousShrink }
-        : {}),
       cancelledVillages: Array.isArray(parsed.cancelledVillages)
         ? parsed.cancelledVillages.filter((v): v is string => typeof v === 'string')
         : [],
@@ -568,29 +666,20 @@ function loadReportFromKey(storageKey: string): NotificationSyncReport | null {
   }
 }
 
-function ensureReportsLoaded(): void {
-  if (hasLoadedReportsFromStorage) return;
-  hasLoadedReportsFromStorage = true;
+function ensureReportLoaded(): void {
+  if (hasLoadedReportFromStorage) return;
+  hasLoadedReportFromStorage = true;
   if (lastSyncReport === null) {
-    lastSyncReport = loadReportFromKey(LAST_REPORT_STORAGE_KEY);
-  }
-  if (lastLaunchReport === null) {
-    lastLaunchReport = loadReportFromKey(LAST_LAUNCH_REPORT_STORAGE_KEY);
+    lastSyncReport = loadReportFromStorage();
   }
 }
 
 function saveLastReport(report: NotificationSyncReport): void {
   lastSyncReport = report;
-  hasLoadedReportsFromStorage = true;
-  if (report.mode === 'trusted_full') {
-    lastLaunchReport = report;
-  }
+  hasLoadedReportFromStorage = true;
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LAST_REPORT_STORAGE_KEY, JSON.stringify(report));
-      if (report.mode === 'trusted_full') {
-        localStorage.setItem(LAST_LAUNCH_REPORT_STORAGE_KEY, JSON.stringify(report));
-      }
     }
   } catch {
     // Best-effort only
@@ -598,18 +687,10 @@ function saveLastReport(report: NotificationSyncReport): void {
 }
 
 export function getLastSyncReport(): NotificationSyncReport | null {
-  ensureReportsLoaded();
+  ensureReportLoaded();
   return lastSyncReport;
 }
 
-export function getLastLaunchReport(): NotificationSyncReport | null {
-  ensureReportsLoaded();
-  return lastLaunchReport;
-}
-
-/**
- * Legacy-compatible diff planner (kept for scripts/test-notification-plan.mjs).
- */
 export function planSync(
   desired: DesiredNotificationItem[],
   pending: PendingNotificationLike[],
@@ -674,7 +755,7 @@ export function planSync(
       typeof p?.id !== 'number' ||
       !Number.isFinite(p.id) ||
       desiredIds.has(p.id) ||
-      isReservedAlarmId(p.id)
+      p.id === TEST_ALARM_ID
     ) {
       continue;
     }
@@ -700,21 +781,6 @@ export function planSync(
 
 export function mergeQueuedForceFlag(existingForce: boolean, incomingForce?: boolean): boolean {
   return existingForce || incomingForce === true;
-}
-
-function resolveSyncMode(options?: SyncNotificationOptions): SyncMode {
-  if (options?.mode === 'trusted_full' || options?.mode === 'force' || options?.mode === 'normal') {
-    return options.mode;
-  }
-  if (options?.fullCleanup === true) return 'trusted_full';
-  if (options?.force === true) return 'force';
-  return 'normal';
-}
-
-function mergeQueuedSyncMode(existing: SyncMode | null, incoming: SyncMode): SyncMode {
-  if (!existing) return incoming;
-  const rank: Record<SyncMode, number> = { normal: 0, force: 1, trusted_full: 2 };
-  return rank[incoming] >= rank[existing] ? incoming : existing;
 }
 
 function formatErrorMessage(err: unknown): string {
@@ -744,7 +810,7 @@ async function scheduleWithFallback(
       errors: [],
     };
   } catch (firstErr) {
-    logError('Alarm adapter schedule failed on first attempt, retrying once', firstErr);
+    logError('LocalNotifications.schedule failed on first attempt, retrying once', firstErr);
     try {
       await adapter.schedule({ notifications: schemas });
       return {
@@ -754,7 +820,7 @@ async function scheduleWithFallback(
       };
     } catch (retryErr) {
       logError(
-        'Alarm adapter schedule failed on retry, falling back to one-by-one scheduling',
+        'LocalNotifications.schedule failed on retry, falling back to one-by-one scheduling',
         retryErr
       );
     }
@@ -773,22 +839,13 @@ async function scheduleWithFallback(
       if (errors.length < 3) {
         errors.push(`id=${item.id}: ${formatErrorMessage(itemErr)}`);
       }
-      logError(`Alarm adapter schedule failed for item id=${item.id}`, itemErr);
+      logError(`LocalNotifications.schedule failed for item id=${item.id}`, itemErr);
     }
   }
 
   return { scheduledIds, failedIds, errors };
 }
 
-export interface ExecuteSyncResult {
-  report: NotificationSyncReport;
-  desiredCount: number;
-  scheduledOk: boolean;
-}
-
-/**
- * Injectable adapter runner (used by automated tests & bridge fallback). Never throws.
- */
 export async function executeSyncPassWithAdapter(
   accounts: AccountSnapshot[],
   adapter: LocalNotificationsAdapter,
@@ -798,9 +855,8 @@ export async function executeSyncPassWithAdapter(
     return null;
   }
 
-  const mode = resolveSyncMode(options);
-  const force = mode === 'force' || mode === 'trusted_full';
-  const fullCleanup = mode === 'trusted_full';
+  const force = options?.force === true;
+  const fullCleanup = options?.fullCleanup === true;
   const activeVillageId = options?.activeVillageId ?? null;
   const now = typeof options?.now === 'number' ? options.now : Date.now();
 
@@ -821,7 +877,7 @@ export async function executeSyncPassWithAdapter(
     const pendingResult = await adapter.getPending();
     pending = Array.isArray(pendingResult?.notifications) ? pendingResult.notifications : [];
   } catch (err) {
-    logError('adapter.getPending failed', err);
+    logError('LocalNotifications.getPending failed', err);
     return null;
   }
 
@@ -909,14 +965,13 @@ export async function executeSyncPassWithAdapter(
         }
       }
     } catch (cancelErr) {
-      logError('adapter.cancel orphans failed', cancelErr);
+      logError('LocalNotifications.cancel orphans failed', cancelErr);
     }
   }
 
   const scheduledCount = Math.max(0, toSchedule.length - failedIdSet.size);
   const report: NotificationSyncReport = {
     at: Date.now(),
-    mode,
     scheduled: scheduledCount,
     cancelled: cancelledCount,
     failed: failedIdSet.size,
@@ -932,50 +987,14 @@ export async function executeSyncPassWithAdapter(
   };
 }
 
-function parseNativeSyncReport(raw: string, fallbackMode: SyncMode): NotificationSyncReport | null {
-  try {
-    const parsed = JSON.parse(raw) as Partial<NativeSyncReport> & { error?: string };
-    if (!parsed || typeof parsed !== 'object') return null;
-    if (typeof parsed.error === 'string' && typeof parsed.scheduled !== 'number') {
-      lastError = parsed.error;
-      return null;
-    }
-    return {
-      at: typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : Date.now(),
-      mode: parsed.mode ?? fallbackMode,
-      scheduled: typeof parsed.scheduled === 'number' ? parsed.scheduled : 0,
-      cancelled: typeof parsed.cancelled === 'number' ? parsed.cancelled : 0,
-      failed: typeof parsed.failed === 'number' ? parsed.failed : 0,
-      missing: typeof parsed.missing === 'number' ? parsed.missing : 0,
-      lateDelivered: typeof parsed.lateDelivered === 'number' ? parsed.lateDelivered : 0,
-      missedMarked: typeof parsed.missedMarked === 'number' ? parsed.missedMarked : 0,
-      suspiciousShrink: parsed.suspiciousShrink === true,
-      cancelledVillages: Array.isArray(parsed.cancelledVillages)
-        ? parsed.cancelledVillages.filter((v): v is string => typeof v === 'string')
-        : [],
-      ...(Array.isArray(parsed.errors) && parsed.errors.length > 0
-        ? { errors: parsed.errors.filter((e): e is string => typeof e === 'string').slice(0, 3) }
-        : {}),
-    };
-  } catch (err) {
-    logError('parseNativeSyncReport failed', err);
-    return null;
-  }
-}
-
 async function runSingleSyncPass(
   accounts: AccountSnapshot[],
-  mode: SyncMode,
+  force: boolean,
+  fullCleanup: boolean,
   activeVillageId: string | null | undefined
 ): Promise<void> {
   if (!isNativeNotificationPlatform()) return;
   if (!Array.isArray(accounts) || accounts.length === 0) return;
-
-  const bridge = getClashAlarmBridge();
-  if (!bridge) {
-    logError('ClashAlarmBridge unavailable on native platform', 'bridge_missing');
-    return;
-  }
 
   try {
     await ensureChannel();
@@ -985,44 +1004,21 @@ async function runSingleSyncPass(
       return;
     }
 
-    // Layer 8 one-time migration cleanup
-    await cleanupLegacyCapacitorAlarmsOnce(bridge);
+    const result = await executeSyncPassWithAdapter(accounts, defaultLocalNotificationsAdapter, {
+      force,
+      fullCleanup,
+      activeVillageId,
+    });
+    if (!result) return;
 
-    const now = Date.now();
-    const specs: AlertSpec[] = planAlerts(accounts, now);
-    const knownVillageIds = accounts
-      .map((a) => (typeof a?.id === 'string' ? a.id.trim() : ''))
-      .filter((id) => id.length > 0);
-
-    let report: NotificationSyncReport | null = null;
-    if (typeof bridge.syncAll === 'function') {
-      const metaPayload = {
-        mode,
-        activeVillageId: activeVillageId ?? null,
-        knownVillageIds,
-      };
-      const rawReport = bridge.syncAll(JSON.stringify(specs), JSON.stringify(metaPayload));
-      report = parseNativeSyncReport(rawReport, mode);
-    } else {
-      const fallback = await executeSyncPassWithAdapter(
-        accounts,
-        createClashAlarmBridgeAdapter(bridge),
-        { mode, activeVillageId }
-      );
-      report = fallback?.report ?? null;
-    }
-
-    if (!report) return;
-
-    const nowTs = report.at;
+    const nowTs = result.report.at;
     lastSyncAt = nowTs;
-    lastDesiredCount = specs.length;
-    if ((mode === 'force' || mode === 'trusted_full') && report.failed === 0) {
+    lastDesiredCount = result.desiredCount;
+    if (force && result.scheduledOk) {
       lastForcedRegisterAt = nowTs;
     }
-    saveLastReport(report);
-    lastError = report.errors?.[0] ?? null;
-    cachedHealth = getNotificationHealth();
+    saveLastReport(result.report);
+    lastError = result.report.errors?.[0] ?? null;
   } catch (err) {
     logError('syncAllNotifications pass failed', err);
   }
@@ -1031,7 +1027,7 @@ async function runSingleSyncPass(
 /**
  * Latest-wins serialized sync:
  * At most one run executes at a time; concurrent calls store the newest snapshot
- * and merge mode by priority (trusted_full > force > normal).
+ * and merge force/fullCleanup with OR so forced runs are never dropped.
  */
 export function syncAllNotifications(
   accounts: AccountSnapshot[],
@@ -1044,9 +1040,9 @@ export function syncAllNotifications(
     return Promise.resolve();
   }
 
-  const incomingMode = resolveSyncMode(options);
   latestQueuedAccounts = accounts;
-  latestQueuedMode = mergeQueuedSyncMode(latestQueuedMode, incomingMode);
+  latestQueuedForce = mergeQueuedForceFlag(latestQueuedForce, options?.force);
+  latestQueuedFullCleanup = latestQueuedFullCleanup || options?.fullCleanup === true;
   if (options?.activeVillageId !== undefined) {
     latestQueuedActiveVillageId = options.activeVillageId;
   }
@@ -1060,12 +1056,14 @@ export function syncAllNotifications(
     try {
       while (latestQueuedAccounts !== null) {
         const nextAccounts = latestQueuedAccounts;
-        const nextMode: SyncMode = latestQueuedMode ?? 'normal';
+        const nextForce = latestQueuedForce;
+        const nextFullCleanup = latestQueuedFullCleanup;
         const nextActiveVillageId = latestQueuedActiveVillageId;
         latestQueuedAccounts = null;
-        latestQueuedMode = null;
+        latestQueuedForce = false;
+        latestQueuedFullCleanup = false;
         latestQueuedActiveVillageId = undefined;
-        await runSingleSyncPass(nextAccounts, nextMode, nextActiveVillageId);
+        await runSingleSyncPass(nextAccounts, nextForce, nextFullCleanup, nextActiveVillageId);
       }
     } catch (err) {
       logError('sync queue loop error', err);
@@ -1078,197 +1076,10 @@ export function syncAllNotifications(
   return activeSyncPromise;
 }
 
-export function getNotificationHealth(): NotificationHealthSnapshot | null {
-  if (!isNativeNotificationPlatform()) return null;
-  const bridge = getClashAlarmBridge();
-  if (!bridge || typeof bridge.getHealth !== 'function') return cachedHealth;
-  try {
-    const raw = bridge.getHealth();
-    const parsed = JSON.parse(raw) as Partial<NotificationHealthSnapshot>;
-    const health: NotificationHealthSnapshot = {
-      scheduledCount: typeof parsed.scheduledCount === 'number' ? parsed.scheduledCount : 0,
-      droppedCount: typeof parsed.droppedCount === 'number' ? parsed.droppedCount : 0,
-      missedCount: typeof parsed.missedCount === 'number' ? parsed.missedCount : 0,
-      lastRearmAt:
-        typeof parsed.lastRearmAt === 'number' && Number.isFinite(parsed.lastRearmAt)
-          ? parsed.lastRearmAt
-          : null,
-      lastExitReason:
-        typeof parsed.lastExitReason === 'string' && parsed.lastExitReason.trim().length > 0
-          ? parsed.lastExitReason.trim()
-          : null,
-      exactOk: parsed.exactOk === true,
-    };
-    cachedHealth = health;
-    return health;
-  } catch (err) {
-    logError('getNotificationHealth failed', err);
-    return cachedHealth;
-  }
-}
-
-export function getMissedAlerts(): MissedAlertItem[] {
-  if (!isNativeNotificationPlatform()) return [];
-  const bridge = getClashAlarmBridge();
-  if (!bridge || typeof bridge.getMissed !== 'function') return [];
-  try {
-    const raw = bridge.getMissed();
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    const items: MissedAlertItem[] = [];
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object') continue;
-      const rec = entry as Record<string, unknown>;
-      const id = Number(rec.id);
-      const triggerAt = Number(rec.triggerAt);
-      if (!Number.isFinite(id) || !Number.isFinite(triggerAt)) continue;
-      items.push({
-        id,
-        villageId: typeof rec.villageId === 'string' ? rec.villageId : '',
-        villageName: typeof rec.villageName === 'string' ? rec.villageName : 'Village',
-        slotKey: typeof rec.slotKey === 'string' ? rec.slotKey : '',
-        kind: (typeof rec.kind === 'string' ? rec.kind : 'builder') as AlertKind,
-        triggerAt,
-        title: typeof rec.title === 'string' ? rec.title : '',
-        body: typeof rec.body === 'string' ? rec.body : '',
-      });
-    }
-    return items;
-  } catch (err) {
-    logError('getMissedAlerts failed', err);
-    return [];
-  }
-}
-
-export function ackMissedAlerts(ids: number[]): boolean {
-  if (!isNativeNotificationPlatform()) return false;
-  const bridge = getClashAlarmBridge();
-  if (!bridge || typeof bridge.ackMissed !== 'function') return false;
-  try {
-    const cleanIds = ids.filter((id) => typeof id === 'number' && Number.isFinite(id));
-    if (cleanIds.length === 0) return true;
-    const res = bridge.ackMissed(JSON.stringify(cleanIds));
-    const idSet = new Set(cleanIds);
-    recentMissedBannerItems = recentMissedBannerItems.filter((item) => !idSet.has(item.id));
-    cachedHealth = getNotificationHealth();
-    return res === 'OK';
-  } catch (err) {
-    logError('ackMissedAlerts failed', err);
-    return false;
-  }
-}
-
-export function getRecentMissedForSettings(): MissedAlertItem[] {
-  const liveUnacked = getMissedAlerts();
-  const byId = new Map<number, MissedAlertItem>();
-  for (const item of recentMissedBannerItems) {
-    byId.set(item.id, item);
-  }
-  for (const item of liveUnacked) {
-    byId.set(item.id, item);
-  }
-  return Array.from(byId.values());
-}
-
-export function clearMissedAlertsInSettings(): void {
-  const all = getRecentMissedForSettings();
-  if (all.length > 0) {
-    ackMissedAlerts(all.map((m) => m.id));
-  }
-  recentMissedBannerItems = [];
-  cachedHealth = getNotificationHealth();
-}
-
-/**
- * Layer 6 missed-alert handling:
- * Called on launch and resume. Fetches unacknowledged missed alerts, posts ONE
- * catch-up notification (id 900002, max 5 lines), acknowledges them so they are
- * not repeated, and returns a single toast string for the UI.
- */
-export async function checkAndNotifyMissedAlerts(): Promise<{
-  missed: MissedAlertItem[];
-  toast: string | null;
-}> {
-  if (!isNativeNotificationPlatform()) {
-    return { missed: [], toast: null };
-  }
-  const bridge = getClashAlarmBridge();
-  if (!bridge) {
-    return { missed: [], toast: null };
-  }
-
-  const missed = getMissedAlerts();
-  if (missed.length === 0) {
-    return { missed: [], toast: null };
-  }
-
-  const summary = formatMissedCatchupSummary(missed);
-  try {
-    if (typeof bridge.postCatchup === 'function') {
-      bridge.postCatchup(summary.title, summary.body);
-    }
-  } catch (err) {
-    logError('postCatchup failed', err);
-  }
-
-  // Keep in Settings list until user clicks Clear, while acking natively so toast/catchup never repeat
-  const existingIds = new Set(recentMissedBannerItems.map((m) => m.id));
-  for (const item of missed) {
-    if (!existingIds.has(item.id)) {
-      recentMissedBannerItems.push(item);
-      existingIds.add(item.id);
-    }
-  }
-
-  try {
-    if (typeof bridge.ackMissed === 'function') {
-      bridge.ackMissed(JSON.stringify(missed.map((m) => m.id)));
-    }
-  } catch (err) {
-    logError('ackMissed after catchup failed', err);
-  }
-
-  cachedHealth = getNotificationHealth();
-  return { missed, toast: summary.toast };
-}
-
-export function getNotificationLog(limit = 10): NativeLogEvent[] {
-  if (!isNativeNotificationPlatform()) return [];
-  const bridge = getClashAlarmBridge();
-  if (!bridge || typeof bridge.getLog !== 'function') return [];
-  try {
-    const raw = bridge.getLog(limit);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    const events: NativeLogEvent[] = [];
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object') continue;
-      const rec = entry as Record<string, unknown>;
-      const ts = Number(rec.ts);
-      if (!Number.isFinite(ts)) continue;
-      events.push({
-        ts,
-        type: typeof rec.type === 'string' ? rec.type : 'event',
-        detail: typeof rec.detail === 'string' ? rec.detail : '',
-      });
-    }
-    return events;
-  } catch (err) {
-    logError('getNotificationLog failed', err);
-    return [];
-  }
-}
-
 export async function getPendingAlarmCount(): Promise<number> {
   if (!isNativeNotificationPlatform()) return 0;
-  const health = getNotificationHealth();
-  if (health) {
-    return health.scheduledCount;
-  }
-  const bridge = getClashAlarmBridge();
-  if (!bridge) return 0;
   try {
-    const res = await createClashAlarmBridgeAdapter(bridge).getPending();
+    const res = await LocalNotifications.getPending();
     return Array.isArray(res?.notifications) ? res.notifications.length : 0;
   } catch (err) {
     logError('getPendingAlarmCount failed', err);
@@ -1278,26 +1089,11 @@ export async function getPendingAlarmCount(): Promise<number> {
 
 export async function scheduleTestAlarm(): Promise<Date | null> {
   if (!isNativeNotificationPlatform()) return null;
-  const bridge = getClashAlarmBridge();
-  if (!bridge) return null;
   try {
     await ensureChannel();
     const perms = await ensureNotificationPermissions();
     if (perms.display === 'denied') {
       cachedDisplayPermission = 'blocked';
-      return null;
-    }
-
-    if (typeof bridge.scheduleTest === 'function') {
-      const raw = bridge.scheduleTest();
-      const parsed = JSON.parse(raw) as { ok?: boolean; triggerAt?: number; error?: string };
-      cachedHealth = getNotificationHealth();
-      if (parsed?.ok && typeof parsed.triggerAt === 'number' && Number.isFinite(parsed.triggerAt)) {
-        return new Date(parsed.triggerAt);
-      }
-      if (parsed?.error) {
-        logError('scheduleTestAlarm bridge returned error', parsed.error);
-      }
       return null;
     }
 
@@ -1314,7 +1110,7 @@ export async function scheduleTestAlarm(): Promise<Date | null> {
       sig: `${triggerEpochMs}|${title}|${body}`,
     };
 
-    const result = await scheduleWithFallback([testItem], createClashAlarmBridgeAdapter(bridge));
+    const result = await scheduleWithFallback([testItem], defaultLocalNotificationsAdapter);
     if (result.failedIds.length > 0) return null;
     return new Date(triggerEpochMs);
   } catch (err) {
@@ -1324,7 +1120,7 @@ export async function scheduleTestAlarm(): Promise<Date | null> {
 }
 
 export function getNotificationStatus(): NotificationStatusSnapshot {
-  ensureReportsLoaded();
+  ensureReportLoaded();
   return {
     permission: cachedDisplayPermission,
     exact: cachedExactPermission,
@@ -1333,7 +1129,5 @@ export function getNotificationStatus(): NotificationStatusSnapshot {
     desiredCount: lastDesiredCount,
     lastError,
     lastReport: lastSyncReport,
-    lastLaunchReport,
-    health: cachedHealth,
   };
 }
