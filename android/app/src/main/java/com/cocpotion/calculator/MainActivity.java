@@ -40,6 +40,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ensureUpgradeNotificationChannel();
+        ClashAlarmManager.captureProcessExitReasons(getApplicationContext());
         Window window = getWindow();
         if (window != null) {
             int topThemeColor = Color.parseColor("#0f172a");
@@ -61,6 +62,10 @@ public class MainActivity extends BridgeActivity {
             webView.addJavascriptInterface(
                 new ClashWidgetJsBridge(this, getApplicationContext()),
                 "ClashWidgetBridge"
+            );
+            webView.addJavascriptInterface(
+                new ClashAlarmJsBridge(getApplicationContext()),
+                "ClashAlarmBridge"
             );
         }
     }
@@ -288,6 +293,69 @@ public class MainActivity extends BridgeActivity {
                 return false;
             }
             return activity.saveBase64PngWithPermissionCheck(base64Png, fileName);
+        }
+    }
+
+    public static class ClashAlarmJsBridge {
+        private final Context appContext;
+
+        public ClashAlarmJsBridge(Context context) {
+            this.appContext = context.getApplicationContext();
+        }
+
+        @JavascriptInterface
+        public String syncAll(String specsJson, String metaJson) {
+            return ClashAlarmManager.syncAll(appContext, specsJson, metaJson);
+        }
+
+        @JavascriptInterface
+        public String getHealth() {
+            return ClashAlarmManager.getHealthJson(appContext);
+        }
+
+        @JavascriptInterface
+        public String getMissed() {
+            return ClashAlarmManager.getMissedJson(appContext);
+        }
+
+        @JavascriptInterface
+        public String ackMissed(String idsJson) {
+            return ClashAlarmManager.ackMissed(appContext, idsJson);
+        }
+
+        @JavascriptInterface
+        public String getLog(int limit) {
+            return ClashAlarmManager.getLogJson(appContext, limit);
+        }
+
+        @JavascriptInterface
+        public String scheduleTest() {
+            return ClashAlarmManager.scheduleTestAlarm(appContext);
+        }
+
+        @JavascriptInterface
+        public String postCatchup(String title, String body) {
+            return ClashAlarmManager.postCatchupNotification(appContext, title, body);
+        }
+
+        @JavascriptInterface
+        public String cancelAll_legacy_migration() {
+            return ClashAlarmManager.cancelAllLegacyMigration(appContext);
+        }
+
+        @JavascriptInterface
+        public String scheduleBatch(String itemsJson) {
+            return ClashAlarmManager.scheduleBatch(appContext, itemsJson);
+        }
+
+        @JavascriptInterface
+        public String cancelBatch(String idsJson) {
+            return ClashAlarmManager.cancelBatch(appContext, idsJson);
+        }
+
+        @JavascriptInterface
+        public String getPending() {
+            return ClashAlarmManager.getPendingJson(appContext);
         }
     }
 }
