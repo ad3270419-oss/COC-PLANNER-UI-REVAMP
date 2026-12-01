@@ -29,6 +29,10 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
         }
 
         Context appContext = context.getApplicationContext();
+        boolean isChainAlarm = intent.getBooleanExtra(
+            ClashAlarmManager.EXTRA_IS_CHAIN_ALARM,
+            false
+        );
         int id = intent.getIntExtra(ClashAlarmManager.EXTRA_ID, -1);
         String title = intent.getStringExtra(ClashAlarmManager.EXTRA_TITLE);
         String body = intent.getStringExtra(ClashAlarmManager.EXTRA_BODY);
@@ -53,6 +57,22 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
                 wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             }
 
+            // === SINGLE_ALARM_CHAIN_START ===
+            if (isChainAlarm) {
+                try {
+                    ClashAlarmManager.handleChainAlarmFired(appContext);
+                } finally {
+                    try {
+                        ClashAlarmManager.armNextChainedAlarm(appContext);
+                    } catch (Exception chainErr) {
+                        Log.e(TAG, "Failed arming next chained alarm", chainErr);
+                    }
+                }
+                return;
+            }
+            // === SINGLE_ALARM_CHAIN_END ===
+
+            // Existing non-chain single-ID receiver path (used when USE_SINGLE_NEXT_ALARM_CHAIN == false)
             // Record that was CANCELLED, missing, or already FIRED must NOT post
             if (!ClashAlarmManager.markFiredAndShouldPost(appContext, id)) {
                 return;

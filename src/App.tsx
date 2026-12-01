@@ -4805,11 +4805,25 @@ export default function App() {
   }, [summaryModalSection]);
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const showToast = (type: 'success' | 'error', text: string) => {
     const id = Date.now();
     setToast({ id, type, text });
-    window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 3500);
   };
@@ -7017,20 +7031,25 @@ export default function App() {
   const handleDownloadFullBackup = () => {
     triggerHaptic(15);
     const payload = buildFullBackupPayload();
+    let objectUrl: string | null = null;
     try {
       const blob = new Blob([payload], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
+      objectUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const dateStr = new Date().toISOString().slice(0, 10);
-      a.href = url;
+      a.href = objectUrl;
       a.download = `clash-planner-backup-${dateStr}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
       showToast('success', 'Downloaded Clash Planner backup file!');
     } catch {
       showToast('error', 'Could not download file — use Copy Backup instead');
+    } finally {
+      if (objectUrl) {
+        const urlToRevoke = objectUrl;
+        window.setTimeout(() => URL.revokeObjectURL(urlToRevoke), 1000);
+      }
     }
   };
 
@@ -8266,6 +8285,8 @@ export default function App() {
         <img
           src="./icons/art_builder_potion.webp"
           alt="Builder Potion"
+          loading="lazy"
+          decoding="async"
           className="w-4 h-4 inline object-contain"
         />
         <span>Builder 10x</span>
@@ -8278,6 +8299,8 @@ export default function App() {
         <img
           src="./icons/art_research_potion.webp"
           alt="Research Potion"
+          loading="lazy"
+          decoding="async"
           className="w-4 h-4 inline object-contain"
         />
         <span>Research 24x</span>
@@ -8290,6 +8313,8 @@ export default function App() {
         <img
           src="./icons/art_pet_potion.webp"
           alt="Pet Potion"
+          loading="lazy"
+          decoding="async"
           className="w-4 h-4 inline object-contain"
         />
         <span>Pet 24x</span>
@@ -8302,6 +8327,8 @@ export default function App() {
         <img
           src="./icons/art_builder_bite.webp"
           alt="Builder Bite"
+          loading="lazy"
+          decoding="async"
           className="w-4 h-4 inline object-contain"
         />
         <span>Bite 2x</span>
@@ -8314,6 +8341,8 @@ export default function App() {
         <img
           src="./icons/art_study_soup.webp"
           alt="Study Soup"
+          loading="lazy"
+          decoding="async"
           className="w-4 h-4 inline object-contain"
         />
         <span>Soup 4x</span>
@@ -8371,6 +8400,8 @@ export default function App() {
               <img
                 src="/icons/art_28000001.webp"
                 alt="Clash Companion"
+                loading="lazy"
+                decoding="async"
                 className="w-full h-full object-contain"
                 onError={(e) => {
                   (e.currentTarget as HTMLImageElement).src = '/icons/art_1000001.webp';
@@ -11261,6 +11292,7 @@ export default function App() {
           try {
             const payload = await triggerClashWrappedImageExport({
               cardElement: modalWrappedCardRef.current,
+              getCardElement: () => modalWrappedCardRef.current,
               accountName: activeAccountProfile.name,
               playerTag: activeModalPlayerTag,
               townHallLevel: resolvedThLevel,
@@ -11357,20 +11389,24 @@ export default function App() {
                   />
                 ) : (
                   <>
-                    {/* Hidden Compact Clash Wrapped Infographic Card for Current Month (Upgrades ONLY) */}
-                    <ClashWrappedInfographicCard
-                      ref={modalWrappedCardRef}
-                      accountName={activeAccountProfile.name}
-                      playerTag={activeModalPlayerTag}
-                      townHallLevel={resolvedThLevel}
-                      monthData={currentMonthWrappedData}
-                    />
+                    {/* Offscreen Clash Wrapped Infographic Card mounted ONLY during export */}
+                    {isExportingWrappedModal && (
+                      <ClashWrappedInfographicCard
+                        ref={modalWrappedCardRef}
+                        accountName={activeAccountProfile.name}
+                        playerTag={activeModalPlayerTag}
+                        townHallLevel={resolvedThLevel}
+                        monthData={currentMonthWrappedData}
+                      />
+                    )}
 
                     {/* On-Device Save & Share Modal for Installed APK / PWA */}
-                    <WrappedImageSaveModal
-                      payload={modalWrappedSavePayload}
-                      onClose={() => setModalWrappedSavePayload(null)}
-                    />
+                    {modalWrappedSavePayload && (
+                      <WrappedImageSaveModal
+                        payload={modalWrappedSavePayload}
+                        onClose={() => setModalWrappedSavePayload(null)}
+                      />
+                    )}
 
                     {/* Option to open 5-Month Upgrade History & Stats tab */}
                     <button
@@ -11413,6 +11449,8 @@ export default function App() {
                               <img
                                 src="/icons/art_builder_potion.webp"
                                 alt="Builder Potion"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-contain"
                                 onError={(e) => {
                                   (e.currentTarget as HTMLImageElement).style.display = 'none';
@@ -11445,6 +11483,8 @@ export default function App() {
                               <img
                                 src="/icons/art_research_potion.webp"
                                 alt="Research Potion"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-contain"
                                 onError={(e) => {
                                   (e.currentTarget as HTMLImageElement).style.display = 'none';
@@ -11477,6 +11517,8 @@ export default function App() {
                               <img
                                 src="/icons/art_pet_potion.webp"
                                 alt="Pet Potion"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-contain"
                                 onError={(e) => {
                                   (e.currentTarget as HTMLImageElement).style.display = 'none';

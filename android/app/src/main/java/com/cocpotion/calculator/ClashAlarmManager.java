@@ -48,6 +48,8 @@ public final class ClashAlarmManager {
     public static final String CHANNEL_DESCRIPTION =
         "Clash of Clans builder, laboratory, pet house, boost, and helper alerts";
 
+    public static final boolean USE_SINGLE_NEXT_ALARM_CHAIN = true;
+
     public static final String ACTION_FIRE_ALARM =
         "com.cocpotion.calculator.ACTION_FIRE_CLASH_ALARM";
     public static final String EXTRA_ID = "id";
@@ -56,6 +58,14 @@ public final class ClashAlarmManager {
 
     public static final int TEST_ALARM_ID = 900001;
     public static final int CATCHUP_NOTIFICATION_ID = 900002;
+
+    // === SINGLE_ALARM_CHAIN_START ===
+    public static final int CHAIN_REQUEST_CODE = 900999;
+    public static final String EXTRA_IS_CHAIN_ALARM = "is_chain_alarm";
+    private static final String ACTION_FIRE_CHAIN_ALARM =
+        "com.cocpotion.calculator.ACTION_FIRE_CLASH_CHAIN_ALARM";
+    private static final long CHAIN_COALESCE_WINDOW_MS = 5_000L;
+    // === SINGLE_ALARM_CHAIN_END ===
 
     public static final String STATE_SCHEDULED = "SCHEDULED";
     public static final String STATE_FIRED = "FIRED";
@@ -180,7 +190,7 @@ public final class ClashAlarmManager {
     }
 
     private static boolean isReservedId(int id) {
-        return id == TEST_ALARM_ID || id == CATCHUP_NOTIFICATION_ID;
+        return id == TEST_ALARM_ID || id == CATCHUP_NOTIFICATION_ID || id == CHAIN_REQUEST_CODE;
     }
 
     private static PendingIntent buildAlarmPendingIntent(
@@ -546,10 +556,15 @@ public final class ClashAlarmManager {
 
             for (JSONObject spec : toArm) {
                 try {
-                    String method = upsertAndArmRecordLocked(appContext, records, spec, now);
-                    if (!hasLivePendingIntent(appContext, spec.optInt("id", -1))) {
-                        missingAfterArm++;
-                        appendLogEntry(logArr, now, "pi-missing", "id=" + spec.optInt("id", -1));
+                    String method;
+                    if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                        method = upsertRecordOnlyLocked(records, spec, now);
+                    } else {
+                        method = upsertAndArmRecordLocked(appContext, records, spec, now);
+                        if (!hasLivePendingIntent(appContext, spec.optInt("id", -1))) {
+                            missingAfterArm++;
+                            appendLogEntry(logArr, now, "pi-missing", "id=" + spec.optInt("id", -1));
+                        }
                     }
                     scheduledOk++;
                     JSONObject r = new JSONObject();
@@ -565,10 +580,15 @@ public final class ClashAlarmManager {
             for (JSONObject spec : retryList) {
                 int id = spec.optInt("id", -1);
                 try {
-                    String method = upsertAndArmRecordLocked(appContext, records, spec, now);
-                    if (!hasLivePendingIntent(appContext, id)) {
-                        missingAfterArm++;
-                        appendLogEntry(logArr, now, "pi-missing", "id=" + id);
+                    String method;
+                    if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                        method = upsertRecordOnlyLocked(records, spec, now);
+                    } else {
+                        method = upsertAndArmRecordLocked(appContext, records, spec, now);
+                        if (!hasLivePendingIntent(appContext, id)) {
+                            missingAfterArm++;
+                            appendLogEntry(logArr, now, "pi-missing", "id=" + id);
+                        }
                     }
                     scheduledOk++;
                     JSONObject r = new JSONObject();
@@ -623,6 +643,35 @@ public final class ClashAlarmManager {
                     } catch (JSONException ignored) {
                         // Ignore
                     }
+                }
+            }
+
+            // 6.5 Single-Next-Alarm Chain arming (replaces 36 per-ID AlarmManager registrations with 1)
+            if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                boolean hasAnyFuture = countFutureScheduledLocked(records, now) > 0;
+                boolean shouldArmChain =
+                    !"normal".equals(mode)
+                        || scheduledOk > 0
+                        || cancelledCount > 0
+                        || recCounts.mutated
+                        || (hasAnyFuture && !hasLiveChainPendingIntent(appContext));
+                if (shouldArmChain) {
+                    try {
+                        armNextChainedAlarmLocked(appContext, records, logArr, metaStore, now);
+                    } catch (Exception chainErr) {
+                        failedCount++;
+                        String msg = chainErr.getMessage() != null
+                            ? chainErr.getMessage()
+                            : chainErr.getClass().getSimpleName();
+                        if (errorsArr.length() < 3) {
+                            errorsArr.put("chain: " + msg);
+                        }
+                        appendLogEntry(logArr, now, "chain-arm-failed", msg);
+                    }
+                }
+                if (hasAnyFuture && !hasLiveChainPendingIntent(appContext)) {
+                    missingAfterArm++;
+                    appendLogEntry(logArr, now, "chain-pi-missing", "requestCode=" + CHAIN_REQUEST_CODE);
                 }
             }
 
@@ -749,31 +798,49 @@ public final class ClashAlarmManager {
 
                 int rearmedCount = 0;
                 int failedCount = 0;
-                Iterator<String> keys = records.keys();
-                while (keys.hasNext()) {
-                    String key = keys.next();
-                    JSONObject rec = records.optJSONObject(key);
-                    if (rec == null) continue;
-                    if (!STATE_SCHEDULED.equals(rec.optString("state", ""))) continue;
-
-                    int id = rec.optInt("id", parseKeyInt(key));
-                    long triggerAt = rec.optLong("triggerAt", 0L);
-                    if (triggerAt <= now - MISSED_GRACE_MS) continue;
-
-                    long effectiveTrigger = triggerAt > now ? triggerAt : (now + 2000L);
+                if (USE_SINGLE_NEXT_ALARM_CHAIN) {
                     try {
-                        armSystemAlarm(
+                        String chainResult = armNextChainedAlarmLocked(
                             appContext,
-                            id,
-                            rec.optString("title", ""),
-                            rec.optString("body", ""),
-                            effectiveTrigger
+                            records,
+                            logArr,
+                            metaStore,
+                            now
                         );
-                        rec.put("armedAt", now);
-                        rearmedCount++;
+                        if (!"cleared".equals(chainResult)) {
+                            rearmedCount = 1;
+                        }
                     } catch (Exception err) {
-                        failedCount++;
-                        Log.w(TAG, "rearmAll failed for id=" + id, err);
+                        failedCount = 1;
+                        Log.w(TAG, "rearmAll chain arm failed", err);
+                    }
+                } else {
+                    Iterator<String> keys = records.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        JSONObject rec = records.optJSONObject(key);
+                        if (rec == null) continue;
+                        if (!STATE_SCHEDULED.equals(rec.optString("state", ""))) continue;
+
+                        int id = rec.optInt("id", parseKeyInt(key));
+                        long triggerAt = rec.optLong("triggerAt", 0L);
+                        if (triggerAt <= now - MISSED_GRACE_MS) continue;
+
+                        long effectiveTrigger = triggerAt > now ? triggerAt : (now + 2000L);
+                        try {
+                            armSystemAlarm(
+                                appContext,
+                                id,
+                                rec.optString("title", ""),
+                                rec.optString("body", ""),
+                                effectiveTrigger
+                            );
+                            rec.put("armedAt", now);
+                            rearmedCount++;
+                        } catch (Exception err) {
+                            failedCount++;
+                            Log.w(TAG, "rearmAll failed for id=" + id, err);
+                        }
                     }
                 }
 
@@ -984,13 +1051,17 @@ public final class ClashAlarmManager {
                         missedCount++;
                     } else {
                         scheduledCount++;
-                        if (!hasLivePendingIntent(appContext, id)) {
+                        if (!USE_SINGLE_NEXT_ALARM_CHAIN && !hasLivePendingIntent(appContext, id)) {
                             droppedCount++;
                         }
                     }
                 } else if (STATE_MISSED.equals(state) && !rec.optBoolean("missedAcked", false)) {
                     missedCount++;
                 }
+            }
+
+            if (USE_SINGLE_NEXT_ALARM_CHAIN && scheduledCount > 0) {
+                droppedCount = hasLiveChainPendingIntent(appContext) ? 0 : 1;
             }
 
             boolean exactOk = true;
@@ -1158,7 +1229,13 @@ public final class ClashAlarmManager {
                 spec.put("title", "Test alarm");
                 spec.put("body", "Clash Planner test notification arrived!");
 
-                String method = upsertAndArmRecordLocked(appContext, records, spec, now);
+                String method;
+                if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                    upsertRecordOnlyLocked(records, spec, now);
+                    method = armNextChainedAlarmLocked(appContext, records, logArr, metaStore, now);
+                } else {
+                    method = upsertAndArmRecordLocked(appContext, records, spec, now);
+                }
                 appendLogEntry(logArr, now, "test-scheduled", "id=900001 method=" + method);
                 saveStoreLocked(prefs, records, logArr, metaStore);
 
@@ -1263,7 +1340,12 @@ public final class ClashAlarmManager {
                 spec.put("title", title != null ? title : "");
                 spec.put("body", body != null ? body : "");
 
-                upsertAndArmRecordLocked(appContext, records, spec, now);
+                if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                    upsertRecordOnlyLocked(records, spec, now);
+                    armNextChainedAlarmLocked(appContext, records, logArr, metaStore, now);
+                } else {
+                    upsertAndArmRecordLocked(appContext, records, spec, now);
+                }
                 saveStoreLocked(prefs, records, logArr, metaStore);
             } catch (JSONException e) {
                 throw new RuntimeException("Failed to serialize alarm id=" + id, e);
@@ -1276,6 +1358,7 @@ public final class ClashAlarmManager {
             return;
         }
         Context appContext = context.getApplicationContext();
+        long now = System.currentTimeMillis();
         synchronized (LOCK) {
             cancelSystemAlarm(appContext, id);
             SharedPreferences prefs = getPrefsLocked(appContext);
@@ -1286,6 +1369,9 @@ public final class ClashAlarmManager {
             if (rec != null) {
                 try {
                     rec.put("state", STATE_CANCELLED);
+                    if (USE_SINGLE_NEXT_ALARM_CHAIN) {
+                        armNextChainedAlarmLocked(appContext, records, logArr, metaStore, now);
+                    }
                     saveStoreLocked(prefs, records, logArr, metaStore);
                 } catch (JSONException ignored) {
                     // Ignore
@@ -1331,6 +1417,381 @@ public final class ClashAlarmManager {
             return out.toString();
         }
     }
+
+    // === SINGLE_ALARM_CHAIN_START ===
+
+    private static PendingIntent buildChainPendingIntent(Context appContext, boolean create) {
+        Intent intent = new Intent(appContext, ClashAlarmReceiver.class);
+        intent.setAction(ACTION_FIRE_CHAIN_ALARM);
+        intent.setData(Uri.parse("clash://alarm/chain"));
+        intent.setPackage(appContext.getPackageName());
+        if (create) {
+            intent.putExtra(EXTRA_IS_CHAIN_ALARM, true);
+        }
+        int flags =
+            (create ? PendingIntent.FLAG_UPDATE_CURRENT : PendingIntent.FLAG_NO_CREATE)
+                | PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(appContext, CHAIN_REQUEST_CODE, intent, flags);
+    }
+
+    public static boolean hasLiveChainPendingIntent(Context context) {
+        if (context == null) {
+            return false;
+        }
+        try {
+            PendingIntent pi = buildChainPendingIntent(context.getApplicationContext(), false);
+            return pi != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String armSystemChainAlarm(Context appContext, long triggerAt) {
+        AlarmManager alarmManager =
+            (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) {
+            throw new IllegalStateException("AlarmManager unavailable");
+        }
+
+        PendingIntent operationPI = buildChainPendingIntent(appContext, true);
+        PendingIntent showIntent = buildShowPendingIntent(appContext, CHAIN_REQUEST_CODE);
+
+        try {
+            AlarmManager.AlarmClockInfo clockInfo =
+                new AlarmManager.AlarmClockInfo(triggerAt, showIntent);
+            alarmManager.setAlarmClock(clockInfo, operationPI);
+            return "setAlarmClock";
+        } catch (SecurityException se1) {
+            Log.w(
+                TAG,
+                "Chain setAlarmClock SecurityException, trying setExactAndAllowWhileIdle",
+                se1
+            );
+            try {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    operationPI
+                );
+                return "setExactAndAllowWhileIdle";
+            } catch (SecurityException se2) {
+                Log.w(
+                    TAG,
+                    "Chain setExactAndAllowWhileIdle SecurityException, falling back to setAndAllowWhileIdle",
+                    se2
+                );
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    operationPI
+                );
+                return "setAndAllowWhileIdle";
+            }
+        }
+    }
+
+    private static void cancelSystemChainAlarm(Context appContext) {
+        try {
+            AlarmManager alarmManager =
+                (AlarmManager) appContext.getSystemService(Context.ALARM_SERVICE);
+            PendingIntent existing = buildChainPendingIntent(appContext, false);
+            if (existing != null) {
+                if (alarmManager != null) {
+                    alarmManager.cancel(existing);
+                }
+                existing.cancel();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "cancelSystemChainAlarm failed", e);
+        }
+    }
+
+    private static void cleanupLegacyPerIdPendingIntentsLocked(
+        Context appContext,
+        JSONObject records
+    ) {
+        Iterator<String> keys = records.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            JSONObject rec = records.optJSONObject(key);
+            if (rec == null) continue;
+            int id = rec.optInt("id", parseKeyInt(key));
+            if (id > 0 && id != CHAIN_REQUEST_CODE && hasLivePendingIntent(appContext, id)) {
+                cancelSystemAlarm(appContext, id);
+            }
+        }
+    }
+
+    private static int countFutureScheduledLocked(JSONObject records, long now) {
+        int count = 0;
+        Iterator<String> keys = records.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            JSONObject rec = records.optJSONObject(key);
+            if (rec == null) continue;
+            if (!STATE_SCHEDULED.equals(rec.optString("state", ""))) continue;
+            long triggerAt = rec.optLong("triggerAt", 0L);
+            if (triggerAt > now - MISSED_GRACE_MS) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String upsertRecordOnlyLocked(
+        JSONObject records,
+        JSONObject spec,
+        long now
+    ) throws JSONException {
+        int id = spec.getInt("id");
+        String title = spec.optString("title", "");
+        String body = spec.optString("body", "");
+        long triggerAt = spec.getLong("triggerAt");
+        String villageId = spec.optString("villageId", "");
+        String villageName = spec.optString("villageName", "");
+        if (villageName.isEmpty()) {
+            villageName = extractVillageNameFromTitle(title);
+        }
+        String slotKey = spec.optString("slotKey", "");
+        String kind = spec.optString("kind", inferKindFromSlotKey(slotKey));
+
+        String key = String.valueOf(id);
+        JSONObject prev = records.optJSONObject(key);
+        int nextVersion = (prev != null ? prev.optInt("version", 0) : 0) + 1;
+
+        JSONObject rec = new JSONObject();
+        rec.put("id", id);
+        rec.put("villageId", villageId);
+        rec.put("villageName", villageName);
+        rec.put("slotKey", slotKey);
+        rec.put("kind", kind);
+        rec.put("triggerAt", triggerAt);
+        rec.put("title", title);
+        rec.put("body", body);
+        rec.put("state", STATE_SCHEDULED);
+        rec.put("firedAt", JSONObject.NULL);
+        rec.put("armedAt", now);
+        rec.put("version", nextVersion);
+        rec.put("missedAcked", false);
+        records.put(key, rec);
+        return "chained";
+    }
+
+    /**
+     * Public entry point to arm the single earliest unfired future alarm in AlarmManager
+     * (or cancel CHAIN_REQUEST_CODE if none remain), cleaning any legacy per-ID PendingIntents.
+     */
+    public static void armNextChainedAlarm(Context context) {
+        if (context == null || !USE_SINGLE_NEXT_ALARM_CHAIN) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        long now = System.currentTimeMillis();
+        synchronized (LOCK) {
+            SharedPreferences prefs = getPrefsLocked(appContext);
+            JSONObject records = readRecordsMapFromPrefs(prefs);
+            JSONArray logArr = readLogFromPrefs(prefs);
+            JSONObject metaStore = readMetaFromPrefs(prefs);
+            try {
+                armNextChainedAlarmLocked(appContext, records, logArr, metaStore, now);
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                Log.e(TAG, "armNextChainedAlarm failed", e);
+                appendLogEntry(logArr, now, "chain-arm-failed", msg);
+            }
+            saveStoreLocked(prefs, records, logArr, metaStore);
+        }
+    }
+
+    private static String armNextChainedAlarmLocked(
+        Context appContext,
+        JSONObject records,
+        JSONArray logArr,
+        JSONObject metaStore,
+        long now
+    ) {
+        // One-time overlap cleanup: cancel any legacy per-ID PendingIntents so multi->chain switch never duplicates
+        cleanupLegacyPerIdPendingIntentsLocked(appContext, records);
+
+        int totalSaved = 0;
+        int earliestId = -1;
+        long earliestTriggerAt = Long.MAX_VALUE;
+        JSONObject earliestRec = null;
+
+        Iterator<String> keys = records.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            JSONObject rec = records.optJSONObject(key);
+            if (rec == null) continue;
+            if (!STATE_SCHEDULED.equals(rec.optString("state", ""))) continue;
+
+            long triggerAt = rec.optLong("triggerAt", 0L);
+            if (triggerAt <= now - MISSED_GRACE_MS) {
+                continue;
+            }
+            totalSaved++;
+            int id = rec.optInt("id", parseKeyInt(key));
+            if (triggerAt < earliestTriggerAt) {
+                earliestTriggerAt = triggerAt;
+                earliestId = id;
+                earliestRec = rec;
+            }
+        }
+
+        if (earliestRec == null || earliestId <= 0) {
+            cancelSystemChainAlarm(appContext);
+            appendLogEntry(logArr, now, "chain-cleared", "totalSaved=0");
+            return "cleared";
+        }
+
+        long effectiveTriggerAt = earliestTriggerAt > now ? earliestTriggerAt : (now + 1000L);
+        String method = armSystemChainAlarm(appContext, effectiveTriggerAt);
+        try {
+            earliestRec.put("armedAt", now);
+            metaStore.put("chainNextId", earliestId);
+            metaStore.put("chainNextTriggerAt", effectiveTriggerAt);
+        } catch (JSONException ignored) {
+            // Ignore
+        }
+
+        long deltaMs = Math.max(0L, effectiveTriggerAt - now);
+        long minsUntil = (deltaMs + 30_000L) / 60_000L;
+        appendLogEntry(
+            logArr,
+            now,
+            "chain-armed",
+            "nextId=" + earliestId
+                + " in=" + minsUntil + "m"
+                + " totalSaved=" + totalSaved
+                + " method=" + method
+        );
+        return method;
+    }
+
+    private static final class DueNotification {
+        final int id;
+        final String title;
+        final String body;
+
+        DueNotification(int id, String title, String body) {
+            this.id = id;
+            this.title = title;
+            this.body = body;
+        }
+    }
+
+    /**
+     * Called by ClashAlarmReceiver when the single chained alarm (CHAIN_REQUEST_CODE) fires.
+     * Fires all unfired alarms within the 5s coalesce window (and <=24h late window),
+     * marks >24h overdue alarms as MISSED, and persists state before posting notifications.
+     * Caller MUST invoke armNextChainedAlarm(context) in a finally block before releasing WakeLock.
+     */
+    public static void handleChainAlarmFired(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        long now = System.currentTimeMillis();
+        List<DueNotification> toPost = new ArrayList<>();
+
+        synchronized (LOCK) {
+            SharedPreferences prefs = getPrefsLocked(appContext);
+            JSONObject records = readRecordsMapFromPrefs(prefs);
+            JSONArray logArr = readLogFromPrefs(prefs);
+            JSONObject metaStore = readMetaFromPrefs(prefs);
+
+            List<String> keysToPrune = new ArrayList<>();
+            boolean mutated = false;
+            Iterator<String> keys = records.keys();
+
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject rec = records.optJSONObject(key);
+                if (rec == null) {
+                    keysToPrune.add(key);
+                    continue;
+                }
+                int id = rec.optInt("id", parseKeyInt(key));
+                String state = rec.optString("state", STATE_SCHEDULED);
+                long triggerAt = rec.optLong("triggerAt", 0L);
+
+                if (STATE_SCHEDULED.equals(state)) {
+                    if (triggerAt <= 0L) {
+                        continue;
+                    }
+                    long overdueMs = now - triggerAt;
+                    if (overdueMs > LATE_DELIVERY_WINDOW_MS) {
+                        try {
+                            rec.put("state", STATE_MISSED);
+                            rec.put("missedAcked", false);
+                            cancelSystemAlarm(appContext, id);
+                            mutated = true;
+                            appendLogEntry(
+                                logArr,
+                                now,
+                                "missed",
+                                "id=" + id
+                                    + " "
+                                    + rec.optString("villageName", "")
+                                    + "/"
+                                    + rec.optString("slotKey", "")
+                            );
+                        } catch (JSONException ignored) {
+                            // Ignore
+                        }
+                    } else if (triggerAt <= now + CHAIN_COALESCE_WINDOW_MS) {
+                        try {
+                            String title = rec.optString("title", "Clash Planner");
+                            String body = rec.optString("body", "");
+                            boolean isLate = overdueMs > MISSED_GRACE_MS;
+                            String finalBody = isLate ? (formatHHMM(triggerAt) + " - " + body) : body;
+                            rec.put("state", STATE_FIRED);
+                            rec.put("firedAt", now);
+                            cancelSystemAlarm(appContext, id);
+                            mutated = true;
+                            toPost.add(new DueNotification(id, title, finalBody));
+                            appendLogEntry(
+                                logArr,
+                                now,
+                                isLate ? "late-fired" : "fired",
+                                "id=" + id
+                                    + " "
+                                    + rec.optString("villageName", "")
+                                    + "/"
+                                    + rec.optString("slotKey", "")
+                            );
+                        } catch (JSONException ignored) {
+                            // Ignore
+                        }
+                    }
+                } else {
+                    long firedAt = rec.isNull("firedAt") ? 0L : rec.optLong("firedAt", 0L);
+                    long armedAt = rec.isNull("armedAt") ? 0L : rec.optLong("armedAt", 0L);
+                    long refTs = firedAt > 0L ? firedAt : (triggerAt > 0L ? triggerAt : armedAt);
+                    if (refTs > 0L && now - refTs > HISTORY_RETENTION_MS) {
+                        keysToPrune.add(key);
+                    }
+                }
+            }
+
+            if (!keysToPrune.isEmpty()) {
+                for (String key : keysToPrune) {
+                    records.remove(key);
+                }
+                mutated = true;
+            }
+
+            if (mutated) {
+                saveStoreLocked(prefs, records, logArr, metaStore);
+            }
+        }
+
+        for (DueNotification item : toPost) {
+            ClashAlarmReceiver.postNotification(appContext, item.id, item.title, item.body);
+        }
+    }
+
+    // === SINGLE_ALARM_CHAIN_END ===
 
     // ---- Internal JSON & storage helpers ----
 

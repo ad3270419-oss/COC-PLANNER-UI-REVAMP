@@ -205,6 +205,8 @@ export const TownHallAssetImage: React.FC<{
     <img
       src={currentSrc}
       alt={alt || `Town Hall ${thLevel ?? ''}`}
+      loading="lazy"
+      decoding="async"
       onError={() => {
         if (sourceIndex + 1 < sources.length) {
           setSourceIndex((prev) => prev + 1);
@@ -393,6 +395,7 @@ export const UpgradeAssetIcon: React.FC<{
             src={currentSrc}
             alt={upgradeTitle || 'Upgrade Icon'}
             loading="lazy"
+            decoding="async"
             onError={() => {
               if (sourceIndex + 1 < sources.length) {
                 setSourceIndex((prev) => prev + 1);

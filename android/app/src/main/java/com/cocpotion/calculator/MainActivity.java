@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.content.ComponentCallbacks2;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -76,6 +77,23 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         VillageAppWidget.updateAllWidgets(getApplicationContext());
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                final WebView webView = getBridge().getWebView();
+                runOnUiThread(() -> {
+                    try {
+                        webView.clearCache(false);
+                    } catch (Throwable ignored) {
+                        // Best-effort RAM-only WebView cache trim
+                    }
+                });
+            }
+        }
     }
 
     private void ensureUpgradeNotificationChannel() {
