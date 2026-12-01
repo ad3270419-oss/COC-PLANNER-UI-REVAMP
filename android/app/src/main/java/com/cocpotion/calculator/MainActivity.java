@@ -30,6 +30,8 @@ import com.getcapacitor.BridgeActivity;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_STORAGE_PERMISSION = 9401;
@@ -305,57 +307,158 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public String syncAll(String specsJson, String metaJson) {
-            return ClashAlarmManager.syncAll(appContext, specsJson, metaJson);
+            try {
+                return ClashAlarmManager.syncAll(appContext, specsJson, metaJson);
+            } catch (Exception e) {
+                return buildErrorJson(e);
+            }
         }
 
         @JavascriptInterface
         public String getHealth() {
-            return ClashAlarmManager.getHealthJson(appContext);
+            try {
+                return ClashAlarmManager.getHealthJson(appContext);
+            } catch (Exception e) {
+                return "{\"scheduledCount\":0,\"droppedCount\":0,\"missedCount\":0,\"lastRearmAt\":null,\"lastExitReason\":null,\"exactOk\":false}";
+            }
         }
 
         @JavascriptInterface
         public String getMissed() {
-            return ClashAlarmManager.getMissedJson(appContext);
+            try {
+                return ClashAlarmManager.getMissedJson(appContext);
+            } catch (Exception e) {
+                return "[]";
+            }
         }
 
         @JavascriptInterface
         public String ackMissed(String idsJson) {
-            return ClashAlarmManager.ackMissed(appContext, idsJson);
+            try {
+                return ClashAlarmManager.ackMissed(appContext, idsJson);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
         }
 
         @JavascriptInterface
         public String getLog(int limit) {
-            return ClashAlarmManager.getLogJson(appContext, limit);
+            try {
+                return ClashAlarmManager.getLogJson(appContext, limit);
+            } catch (Exception e) {
+                return "[]";
+            }
         }
 
         @JavascriptInterface
         public String scheduleTest() {
-            return ClashAlarmManager.scheduleTestAlarm(appContext);
+            try {
+                return ClashAlarmManager.scheduleTestAlarmJson(appContext);
+            } catch (Exception e) {
+                return buildErrorJson(e);
+            }
         }
 
         @JavascriptInterface
         public String postCatchup(String title, String body) {
-            return ClashAlarmManager.postCatchupNotification(appContext, title, body);
+            try {
+                return ClashAlarmManager.postCatchupNotification(appContext, title, body);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
         }
 
         @JavascriptInterface
         public String cancelAll_legacy_migration() {
-            return ClashAlarmManager.cancelAllLegacyMigration(appContext);
+            try {
+                return ClashAlarmManager.recordLegacyMigration(appContext);
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
         }
 
+        // Thin wrappers over the same v2 store for backward compatibility
         @JavascriptInterface
         public String scheduleBatch(String itemsJson) {
-            return ClashAlarmManager.scheduleBatch(appContext, itemsJson);
+            try {
+                if (itemsJson == null || itemsJson.trim().isEmpty()) {
+                    return "OK";
+                }
+                JSONArray items = new JSONArray(itemsJson);
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.getJSONObject(i);
+                    int id = item.getInt("id");
+                    String title = item.optString("title", "");
+                    String body = item.optString("body", "");
+                    long triggerAtMs = item.getLong("triggerAtMs");
+                    String extraJson;
+                    if (item.has("extraJson") && !item.isNull("extraJson")) {
+                        extraJson = item.optString("extraJson", "{}");
+                    } else {
+                        JSONObject extraObj = item.optJSONObject("extra");
+                        extraJson = extraObj != null ? extraObj.toString() : "{}";
+                    }
+                    ClashAlarmManager.scheduleAlarm(
+                        appContext,
+                        id,
+                        title,
+                        body,
+                        triggerAtMs,
+                        extraJson
+                    );
+                }
+                return "OK";
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
         }
 
         @JavascriptInterface
         public String cancelBatch(String idsJson) {
-            return ClashAlarmManager.cancelBatch(appContext, idsJson);
+            try {
+                if (idsJson == null || idsJson.trim().isEmpty()) {
+                    return "OK";
+                }
+                JSONArray ids = new JSONArray(idsJson);
+                for (int i = 0; i < ids.length(); i++) {
+                    Object entry = ids.get(i);
+                    int id;
+                    if (entry instanceof JSONObject) {
+                        id = ((JSONObject) entry).getInt("id");
+                    } else {
+                        id = ids.getInt(i);
+                    }
+                    ClashAlarmManager.cancelAlarm(appContext, id);
+                }
+                return "OK";
+            } catch (Exception e) {
+                return "ERROR: " + safeErrorMessage(e);
+            }
         }
 
         @JavascriptInterface
         public String getPending() {
-            return ClashAlarmManager.getPendingJson(appContext);
+            try {
+                return ClashAlarmManager.getPendingJson(appContext);
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        private static String safeErrorMessage(Exception e) {
+            String msg = e.getMessage();
+            return (msg != null && !msg.isEmpty()) ? msg : e.getClass().getSimpleName();
+        }
+
+        private static String buildErrorJson(Exception e) {
+            try {
+                JSONObject err = new JSONObject();
+                err.put("ok", false);
+                err.put("error", safeErrorMessage(e));
+                return err.toString();
+            } catch (Exception ignored) {
+                return "{\"ok\":false,\"error\":\"bridge_error\"}";
+            }
         }
     }
 }

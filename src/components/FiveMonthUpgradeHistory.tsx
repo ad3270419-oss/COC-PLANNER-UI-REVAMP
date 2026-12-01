@@ -1655,7 +1655,7 @@ export const FiveMonthUpgradeHistory: React.FC<FiveMonthUpgradeHistoryProps> = (
 
   return (
     <div className="space-y-4">
-      {/* Hidden Compact Infographic Card ("CLASH WRAPPED") for Export */}
+      {/* Hidden Compact Infographic Card in DOM for html2canvas export */}
       <ClashWrappedInfographicCard
         ref={wrappedCardRef}
         accountName={accountName}

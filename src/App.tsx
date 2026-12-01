@@ -11357,7 +11357,7 @@ export default function App() {
                   />
                 ) : (
                   <>
-                    {/* Hidden Clash Wrapped Infographic Card for Export */}
+                    {/* Hidden Compact Clash Wrapped Infographic Card for Current Month (Upgrades ONLY) */}
                     <ClashWrappedInfographicCard
                       ref={modalWrappedCardRef}
                       accountName={activeAccountProfile.name}

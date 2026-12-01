@@ -14,12 +14,16 @@ import {
   MISSED_GRACE_MS,
   SMALL_ICON,
   TEST_ALARM_ID,
+  allocateUniqueId,
+  classifyRecordsAtTime,
   formatClockHHMM,
+  formatLateAlertBody,
   formatMissedCatchupSummary,
   getHelperAvailableTimestamp,
   getSlotNotificationId,
   isReservedAlarmId,
   planAlerts,
+  planSyncNative,
   sanitizeUpgradeName,
   type AccountSnapshot,
   type AlarmRecordState,
@@ -30,8 +34,11 @@ import {
   type MissedAlertItem,
   type NativeAlarmRecord,
   type NativeLogEvent,
+  type NativeSyncMeta,
+  type NativeSyncPlan,
   type NativeSyncReport,
   type NotificationHealthSnapshot,
+  type PerRecordSyncResult,
   type SyncMode,
   type UpgradeSlotSnapshot,
 } from './notificationPlanner';
@@ -47,12 +54,16 @@ export {
   MISSED_GRACE_MS,
   SMALL_ICON,
   TEST_ALARM_ID,
+  allocateUniqueId,
+  classifyRecordsAtTime,
   formatClockHHMM,
+  formatLateAlertBody,
   formatMissedCatchupSummary,
   getHelperAvailableTimestamp,
   getSlotNotificationId,
   isReservedAlarmId,
   planAlerts,
+  planSyncNative,
   sanitizeUpgradeName,
   type AccountSnapshot,
   type AlarmRecordState,
@@ -63,8 +74,11 @@ export {
   type MissedAlertItem,
   type NativeAlarmRecord,
   type NativeLogEvent,
+  type NativeSyncMeta,
+  type NativeSyncPlan,
   type NativeSyncReport,
   type NotificationHealthSnapshot,
+  type PerRecordSyncResult,
   type SyncMode,
   type UpgradeSlotSnapshot,
 };
@@ -241,6 +255,10 @@ function getClashAlarmBridge(): ClashAlarmBridgeApi | null {
   return null;
 }
 
+/**
+ * Ensures the Android high-importance notification channel exists.
+ * Capacitor LocalNotifications is kept only for channel & permission calls.
+ */
 export async function ensureChannel(): Promise<void> {
   if (!isNativeNotificationPlatform()) return;
   try {
@@ -257,6 +275,10 @@ export async function ensureChannel(): Promise<void> {
   }
 }
 
+/**
+ * Checks/requests notification display permission and inspects exact alarm permission.
+ * Prompts for exact alarm setting at most once per 24 hours, non-blocking, never throws.
+ */
 export async function ensureNotificationPermissions(): Promise<NotificationPermissionResult> {
   if (!isNativeNotificationPlatform()) {
     return { display: 'unknown', exact: 'unknown' };
@@ -316,6 +338,10 @@ export async function ensureNotificationPermissions(): Promise<NotificationPermi
   }
 }
 
+/**
+ * Adapter over Layer 1 planAlerts returning the legacy DesiredNotificationItem shape
+ * used by existing tests in scripts/test-notification-plan.mjs.
+ */
 export function buildDesiredNotifications(
   accounts: AccountSnapshot[],
   now = Date.now()
@@ -430,6 +456,10 @@ export function createClashAlarmBridgeAdapter(
   };
 }
 
+/**
+ * Layer 8 one-time migration: cancels any leftover Capacitor-scheduled alarms
+ * once (guarded by localStorage flag) so only the native engine schedules alerts.
+ */
 async function cleanupLegacyCapacitorAlarmsOnce(bridge: ClashAlarmBridgeApi): Promise<void> {
   if (hasCleanedLegacyCapacitorAlarms) return;
   try {
@@ -577,6 +607,9 @@ export function getLastLaunchReport(): NotificationSyncReport | null {
   return lastLaunchReport;
 }
 
+/**
+ * Legacy-compatible diff planner (kept for scripts/test-notification-plan.mjs).
+ */
 export function planSync(
   desired: DesiredNotificationItem[],
   pending: PendingNotificationLike[],
@@ -753,6 +786,9 @@ export interface ExecuteSyncResult {
   scheduledOk: boolean;
 }
 
+/**
+ * Injectable adapter runner (used by automated tests & bridge fallback). Never throws.
+ */
 export async function executeSyncPassWithAdapter(
   accounts: AccountSnapshot[],
   adapter: LocalNotificationsAdapter,
@@ -949,6 +985,7 @@ async function runSingleSyncPass(
       return;
     }
 
+    // Layer 8 one-time migration cleanup
     await cleanupLegacyCapacitorAlarmsOnce(bridge);
 
     const now = Date.now();
@@ -991,6 +1028,11 @@ async function runSingleSyncPass(
   }
 }
 
+/**
+ * Latest-wins serialized sync:
+ * At most one run executes at a time; concurrent calls store the newest snapshot
+ * and merge mode by priority (trusted_full > force > normal).
+ */
 export function syncAllNotifications(
   accounts: AccountSnapshot[],
   options?: SyncNotificationOptions
@@ -1137,6 +1179,12 @@ export function clearMissedAlertsInSettings(): void {
   cachedHealth = getNotificationHealth();
 }
 
+/**
+ * Layer 6 missed-alert handling:
+ * Called on launch and resume. Fetches unacknowledged missed alerts, posts ONE
+ * catch-up notification (id 900002, max 5 lines), acknowledges them so they are
+ * not repeated, and returns a single toast string for the UI.
+ */
 export async function checkAndNotifyMissedAlerts(): Promise<{
   missed: MissedAlertItem[];
   toast: string | null;
@@ -1163,6 +1211,7 @@ export async function checkAndNotifyMissedAlerts(): Promise<{
     logError('postCatchup failed', err);
   }
 
+  // Keep in Settings list until user clicks Clear, while acking natively so toast/catchup never repeat
   const existingIds = new Set(recentMissedBannerItems.map((m) => m.id));
   for (const item of missed) {
     if (!existingIds.has(item.id)) {
