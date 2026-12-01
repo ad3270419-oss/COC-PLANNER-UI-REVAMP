@@ -1,22 +1,14 @@
 package com.cocpotion.calculator;
 
-import android.Manifest;
-import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.os.Build;
 import android.os.PowerManager;
 import android.util.Log;
-import androidx.core.app.NotificationCompat;
-import androidx.core.app.NotificationManagerCompat;
-import androidx.core.content.ContextCompat;
 
 /**
- * Receives native AlarmManager broadcasts, acquires a brief WakeLock,
- * verifies the record is still SCHEDULED (never posts for CANCELLED/missing/FIRED),
- * marks it FIRED in 7-day history, and posts a high-priority BigText notification.
+ * Receives native AlarmManager.setAlarmClock() broadcasts, wakes the CPU briefly,
+ * posts the upgrade/helper/boost notification, and refreshes home-screen widgets.
  */
 public class ClashAlarmReceiver extends BroadcastReceiver {
     private static final String TAG = "ClashAlarmReceiver";
@@ -28,119 +20,41 @@ public class ClashAlarmReceiver extends BroadcastReceiver {
             return;
         }
 
-        Context appContext = context.getApplicationContext();
-        int id = intent.getIntExtra(ClashAlarmManager.EXTRA_ID, -1);
-        String title = intent.getStringExtra(ClashAlarmManager.EXTRA_TITLE);
-        String body = intent.getStringExtra(ClashAlarmManager.EXTRA_BODY);
-
-        if (title == null || title.trim().isEmpty()) {
-            title = "Clash Planner";
-        }
-        if (body == null) {
-            body = "";
-        }
-
         PowerManager.WakeLock wakeLock = null;
         try {
-            PowerManager powerManager =
-                (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
-            if (powerManager != null) {
-                wakeLock = powerManager.newWakeLock(
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
-                    "ClashPlanner:AlarmWakeLock"
+                    "ClashPlanner:AlarmFireWakeLock"
                 );
                 wakeLock.setReferenceCounted(false);
                 wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             }
 
-            // Record that was CANCELLED, missing, or already FIRED must NOT post
-            if (!ClashAlarmManager.markFiredAndShouldPost(appContext, id)) {
+            int id = intent.getIntExtra(ClashAlarmManager.EXTRA_ID, -1);
+            if (id < 0) {
                 return;
             }
+            String title = intent.getStringExtra(ClashAlarmManager.EXTRA_TITLE);
+            String body = intent.getStringExtra(ClashAlarmManager.EXTRA_BODY);
+            long triggerAt = intent.getLongExtra(ClashAlarmManager.EXTRA_TRIGGER_AT, 0L);
 
-            postNotification(appContext, id, title, body);
+            ClashAlarmManager.onAlarmFired(context, id, title, body, triggerAt);
+
+            try {
+                VillageAppWidget.updateAllWidgets(context.getApplicationContext());
+            } catch (Exception widgetEx) {
+                Log.w(TAG, "Widget refresh after alarm fire failed", widgetEx);
+            }
         } catch (Exception e) {
-            Log.e(TAG, "Failed handling alarm broadcast id=" + id, e);
+            Log.e(TAG, "onReceive failed", e);
         } finally {
             if (wakeLock != null && wakeLock.isHeld()) {
                 try {
                     wakeLock.release();
-                } catch (Exception ignored) {
-                    // Ignore release errors if WakeLock already timed out
-                }
+                } catch (Exception ignored) {}
             }
-        }
-    }
-
-    public static boolean postNotification(
-        Context context,
-        int notificationId,
-        String title,
-        String body
-    ) {
-        if (context == null) {
-            return false;
-        }
-        Context appContext = context.getApplicationContext();
-        String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "Clash Planner";
-        String safeBody = body != null ? body : "";
-
-        try {
-            ClashAlarmManager.ensureNotificationChannel(appContext);
-
-            Intent launchIntent = new Intent(appContext, MainActivity.class);
-            launchIntent.setAction(Intent.ACTION_MAIN);
-            launchIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-            launchIntent.setFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
-            );
-            int safeNotifId =
-                notificationId >= 0
-                    ? notificationId
-                    : (int) (System.currentTimeMillis() & 0x7fffffff);
-
-            PendingIntent contentIntent = PendingIntent.getActivity(
-                appContext,
-                safeNotifId,
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-            );
-
-            NotificationCompat.Builder builder =
-                new NotificationCompat.Builder(appContext, ClashAlarmManager.CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_stat_clash)
-                    .setContentTitle(safeTitle)
-                    .setContentText(safeBody)
-                    .setStyle(new NotificationCompat.BigTextStyle().bigText(safeBody))
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setCategory(NotificationCompat.CATEGORY_REMINDER)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                    .setDefaults(NotificationCompat.DEFAULT_ALL)
-                    .setAutoCancel(true)
-                    .setContentIntent(contentIntent);
-
-            boolean canNotify =
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-                    || ContextCompat.checkSelfPermission(
-                        appContext,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) == PackageManager.PERMISSION_GRANTED;
-
-            if (!canNotify) {
-                Log.w(TAG, "POST_NOTIFICATIONS not granted; skipped notification id=" + safeNotifId);
-                return false;
-            }
-
-            NotificationManagerCompat.from(appContext).notify(safeNotifId, builder.build());
-            return true;
-        } catch (SecurityException se) {
-            Log.e(TAG, "SecurityException posting notification id=" + notificationId, se);
-            return false;
-        } catch (Exception e) {
-            Log.e(TAG, "Failed posting notification id=" + notificationId, e);
-            return false;
         }
     }
 }
